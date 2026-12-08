@@ -47,6 +47,17 @@ public class SelfTest {
         T.check("tiny paths skipped", !e.contains("/a"));
         List<Secrets.Match> many = Secrets.scan(("AK" + "IAQ3EGRZ7XJ4K2P9T").repeat(1) + "B " + aws, 10);
         T.check("duplicates collapsed", many.stream().filter(m -> m.rule().name().startsWith("AWS")).count() == 1);
+        T.check("Telegram bot token", found(j("bot = '7712345678:", "AA", "Fq3Zt9Lm2Xv7Np4Tb9Wc1Kd8Rs6Hy0JgE'"), "Telegram bot token"));
+        T.check("Sentry DSN", found(j("dsn: 'https://", "4f9a1c2b3d4e5f60718293a4b5c6d7e8", "@o123456.ingest.sentry.io/4504'"), "Sentry DSN"));
+        T.check("DigitalOcean token", found(j("do", "p_v1_", "a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0a1b2c3d4e5f6a7b8c9d0a1b2"), "DigitalOcean token"));
+        T.check("Docker Hub PAT", found(j("dckr", "_pat_", "Xq3Zt9Lm2Xv7Np4Tb9Wc1Kd8Rs6"), "Docker Hub personal access token"));
+        T.check("Hugging Face token", found(j("h", "f_", "QxZrLmXvNpTbWcKdRsHyJgEaBcDeFgHiJk"), "Hugging Face token"));
+        T.check("Vault token", found(j("VAULT_TOKEN=h", "vs.", "CAESIJq3Zt9Lm2Xv7Np4Tb9Wc1K"), "HashiCorp Vault token"));
+        T.check("Postman key", found(j("PM", "AK-", "64a1b2c3d4e5f6a7b8c9d0e1", "-", "0123456789abcdef0123456789abcdef01"), "Postman API key"));
+        T.check("Cloudinary URL", found(j("cloudinary", "://123456789012345:", "Aq3Zt9Lm2Xv7Np4Tb9Wc1Kd8", "@demo-cloud"), "Cloudinary URL"));
+        T.check("Datadog key in config", found(j("DD_API_KEY: \"", "0f1e2d3c4b5a69788796a5b4c3d2e1f0", "\""), "Datadog API key"));
+        T.check("plain hex without context is not a Datadog key", !found("hash: \"0f1e2d3c4b5a69788796a5b4c3d2e1f0\"", "Datadog API key"));
+        T.check("over 50 rules", Secrets.RULES.size() > 50);
         T.done();
     }
 }

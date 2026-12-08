@@ -2,7 +2,7 @@
 
 # SecretSweep
 
-**Passive secret and endpoint discovery in every response: 34 rules, entropy filtering, redacted reporting.**
+**Passive secret and endpoint discovery in every response: 54 rules, entropy filtering, redacted reporting.**
 
 [![build](https://github.com/BegdeBekir/SecretSweep/actions/workflows/build.yml/badge.svg)](https://github.com/BegdeBekir/SecretSweep/actions/workflows/build.yml)
 [![release](https://img.shields.io/github/v/release/BegdeBekir/SecretSweep?label=release&color=orange)](https://github.com/BegdeBekir/SecretSweep/releases/latest)
@@ -22,11 +22,12 @@ filtering keep false positives low; secrets are **redacted** in reports.
 
 ## Features
 
-- **34 detection rules** including AWS access/secret keys, Google API & OAuth secrets, service-account keys, Firebase URLs, Stripe, Slack tokens & webhooks, Discord webhooks, GitHub (classic + fine-grained), GitLab, npm, OpenAI, Anthropic, Twilio, SendGrid, Mailgun, Mailchimp, Shopify, Square, Braintree, Heroku, Azure connection strings & SAS tokens, private keys, DB connection strings, basic-auth URLs, JWTs, generic `secret = "…"` assignments, internal IPs, source maps.
+- **54 detection rules** including AWS access/secret keys, Google API & OAuth secrets, service-account keys, Firebase URLs, Stripe, Slack tokens & webhooks, Discord webhooks, GitHub (classic + fine-grained), GitLab, npm, OpenAI, Anthropic, Twilio, SendGrid, Mailgun, Mailchimp, Shopify, Square, Braintree, Heroku, Azure connection strings & SAS tokens, private keys, DB connection strings, basic-auth URLs, JWTs, generic `secret = "…"` assignments, internal IPs, source maps.
 - **Entropy filter** and placeholder detection (`YOUR_API_KEY`, `xxxx`, `example` …).
 - **Endpoint extraction** from JS: absolute URLs, `/api/...` paths, fetch/axios calls — "Copy all endpoints" in one click.
 - **Passive scanner check** (Pro) + **Proxy recorder** that works in Community too.
 - Context menu: scan selected responses or **the whole site map**.
+- **20 new rules in 1.2**: Telegram bot tokens, Sentry DSNs, Mapbox secret tokens, Algolia admin keys, Datadog, New Relic, Cloudinary, DigitalOcean, Dropbox, HashiCorp Vault, Postman, PyPI, Docker Hub, Linear, Atlassian, HubSpot, Hugging Face, Supabase service-role keys, Okta and Twilio SID + auth token pairs.
 
 ## How it works
 
