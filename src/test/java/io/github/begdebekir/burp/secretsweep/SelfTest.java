@@ -1,6 +1,6 @@
-package com.begdebekir.burp.secretsweep;
+package io.github.begdebekir.burp.secretsweep;
 
-import com.begdebekir.burp.test.T;
+import io.github.begdebekir.burp.test.T;
 
 import java.util.List;
 import java.util.Set;

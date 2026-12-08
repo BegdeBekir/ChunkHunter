@@ -1,4 +1,4 @@
-package com.begdebekir.burp.secretsweep;
+package io.github.begdebekir.burp.secretsweep;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;

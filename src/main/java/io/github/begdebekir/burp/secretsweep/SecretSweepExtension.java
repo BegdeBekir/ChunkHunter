@@ -1,4 +1,4 @@
-package com.begdebekir.burp.secretsweep;
+package io.github.begdebekir.burp.secretsweep;
 
 import burp.api.montoya.BurpExtension;
 import burp.api.montoya.MontoyaApi;
@@ -20,11 +20,11 @@ import burp.api.montoya.scanner.scancheck.PassiveScanCheck;
 import burp.api.montoya.scanner.scancheck.ScanCheckType;
 import burp.api.montoya.ui.contextmenu.ContextMenuEvent;
 import burp.api.montoya.ui.contextmenu.ContextMenuItemsProvider;
-import com.begdebekir.burp.common.Issues;
-import com.begdebekir.burp.common.ResultsTable;
-import com.begdebekir.burp.common.Text;
-import com.begdebekir.burp.common.Ui;
-import com.begdebekir.burp.common.Workers;
+import io.github.begdebekir.burp.common.Issues;
+import io.github.begdebekir.burp.common.ResultsTable;
+import io.github.begdebekir.burp.common.Text;
+import io.github.begdebekir.burp.common.Ui;
+import io.github.begdebekir.burp.common.Workers;
 
 import javax.swing.*;
 import java.awt.*;
