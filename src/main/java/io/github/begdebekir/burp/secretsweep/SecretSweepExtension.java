@@ -20,7 +20,9 @@ import burp.api.montoya.scanner.scancheck.PassiveScanCheck;
 import burp.api.montoya.scanner.scancheck.ScanCheckType;
 import burp.api.montoya.ui.contextmenu.ContextMenuEvent;
 import burp.api.montoya.ui.contextmenu.ContextMenuItemsProvider;
+import burp.api.montoya.http.message.requests.HttpRequest;
 import io.github.begdebekir.burp.common.Issues;
+import io.github.begdebekir.burp.common.Net;
 import io.github.begdebekir.burp.common.ResultsTable;
 import io.github.begdebekir.burp.common.Text;
 import io.github.begdebekir.burp.common.Ui;
@@ -58,6 +60,8 @@ public class SecretSweepExtension implements BurpExtension {
     private JCheckBox showInfo;
     private final Set<String> seenSecrets = ConcurrentHashMap.newKeySet();
     private final Set<String> seenEndpoints = ConcurrentHashMap.newKeySet();
+    private final Set<String> seenMaps = ConcurrentHashMap.newKeySet();
+    private JCheckBox fetchMaps;
     private final AtomicInteger n1 = new AtomicInteger();
     private final AtomicInteger n2 = new AtomicInteger();
 
@@ -82,6 +86,9 @@ public class SecretSweepExtension implements BurpExtension {
         scopeOnly.addActionListener(e -> Ui.savePrefBool(api, "ss.scope", scopeOnly.isSelected()));
         showInfo = new JCheckBox("Show informational findings (JWTs, internal IPs, source maps)", Ui.prefBool(api, "ss.info", true));
         showInfo.addActionListener(e -> Ui.savePrefBool(api, "ss.info", showInfo.isSelected()));
+        fetchMaps = new JCheckBox("Fetch source maps of in-scope scripts (one request per .map)", Ui.prefBool(api, "ss.maps", false));
+        fetchMaps.setToolTipText("Source maps seen in traffic are always unpacked. With this option SecretSweep also requests the .map a script points to.");
+        fetchMaps.addActionListener(e -> Ui.savePrefBool(api, "ss.maps", fetchMaps.isSelected()));
         secrets = new ResultsTable(api, new String[]{"#", "Severity", "Type", "Value (redacted)", "Found in"},
                 new Class<?>[]{Integer.class, String.class, String.class, String.class, String.class});
         secrets.persistIn("secrets");
@@ -102,7 +109,7 @@ public class SecretSweepExtension implements BurpExtension {
         top.add(Ui.header("SecretSweep — secrets & endpoint hunter",
                 "Watches Proxy responses (JS bundles, HTML, JSON, configs) for " + Secrets.RULES.size()
                         + " kinds of keys and tokens, and extracts API paths and URLs referenced in JavaScript. No extra requests are sent."), BorderLayout.NORTH);
-        top.add(Ui.row(scopeOnly, showInfo), BorderLayout.SOUTH);
+        top.add(Ui.row(scopeOnly, showInfo, fetchMaps), BorderLayout.SOUTH);
         JPanel root = new JPanel(new BorderLayout());
         root.add(top, BorderLayout.NORTH);
         root.add(tabs, BorderLayout.CENTER);
@@ -158,8 +165,47 @@ public class SecretSweepExtension implements BurpExtension {
     }
 
     void analyze(HttpRequestResponse rr) {
+        analyze(rr, false);
+    }
+
+    /** @param forceMaps fetch the script's source map even when the option is off (explicit menu action) */
+    void analyze(HttpRequestResponse rr, boolean forceMaps) {
         String body = rr.response().bodyToString();
         String url = rr.request().url();
+        if (SourceMaps.isSourceMap(body)) {
+            if (seenMaps.add(rr.request().url().replaceAll("\\?.*$", ""))) unpack(rr, url);
+            return;
+        }
+        String mapUrl = SourceMaps.mapUrl(url, body);
+        if (mapUrl != null && (forceMaps || fetchMaps.isSelected()) && seenMaps.add(mapUrl.replaceAll("\\?.*$", ""))) {
+            HttpRequestResponse map = fetch(rr, mapUrl, forceMaps);
+            if (map != null && SourceMaps.isSourceMap(Net.body(map))) unpack(map, mapUrl);
+        }
+        scanText(body, Text.truncate(url, 200), rr, rr.response().mimeType());
+    }
+
+    /** Requests a source map with the script's request as template (cookies, headers), same scope rules. */
+    HttpRequestResponse fetch(HttpRequestResponse script, String mapUrl, boolean forced) {
+        try {
+            if (!forced && !api.scope().isInScope(mapUrl)) return null;
+            HttpRequest r = HttpRequest.httpRequestFromUrl(mapUrl);
+            String cookie = script.request().headerValue("Cookie");
+            if (cookie != null && r.httpService().host().equalsIgnoreCase(script.request().httpService().host())) r = r.withHeader("Cookie", cookie);
+            return Net.send(api, r);
+        } catch (Exception e) {
+            api.logging().logToError("SecretSweep: could not fetch " + mapUrl + ": " + e.getMessage());
+            return null;
+        }
+    }
+
+    /** Scans every original file of a source map; findings name the map and the file. */
+    void unpack(HttpRequestResponse map, String mapUrl) {
+        List<SourceMaps.Source> files = SourceMaps.sources(Net.body(map));
+        for (SourceMaps.Source f : files) scanText(f.content(), Text.truncate(mapUrl, 120) + " → " + Text.truncate(f.name(), 120), map, MimeType.SCRIPT);
+        api.logging().logToOutput("SecretSweep: unpacked " + files.size() + " original file(s) from " + mapUrl);
+    }
+
+    void scanText(String body, String where, HttpRequestResponse rr, MimeType mt) {
         for (Secrets.Match m : Secrets.scan(body, 10)) {
             if (m.rule().severity() == Secrets.Sev.INFO && !showInfo.isSelected()) continue;
             if (!seenSecrets.add(m.rule().name() + "|" + m.value())) continue;
@@ -169,13 +215,12 @@ public class SecretSweepExtension implements BurpExtension {
                 case LOW -> ResultsTable.YELLOW;
                 default -> null;
             };
-            secrets.add(new Object[]{n1.incrementAndGet(), m.rule().severity().name(), m.rule().name(), Secrets.redact(m.value()), Text.truncate(url, 200)},
+            secrets.add(new Object[]{n1.incrementAndGet(), m.rule().severity().name(), m.rule().name(), Secrets.redact(m.value()), where},
                     c, "Response", Issues.markResponse(rr, m.value()));
         }
-        MimeType mt = rr.response().mimeType();
         if (mt == MimeType.SCRIPT || mt == MimeType.HTML || mt == MimeType.JSON) {
             for (String e : Secrets.endpoints(body, 500)) {
-                if (seenEndpoints.add(e)) endpoints.add(new Object[]{n2.incrementAndGet(), e, Text.truncate(url, 200)}, null, "Source", rr);
+                if (seenEndpoints.add(e)) endpoints.add(new Object[]{n2.incrementAndGet(), e, where}, null, "Source", rr);
             }
         }
     }
@@ -216,7 +261,9 @@ public class SecretSweepExtension implements BurpExtension {
                 api.logging().logToOutput("SecretSweep: scanned " + done.size() + " in-scope site map responses"
                         + (done.isEmpty() ? " (add the target to Target → Scope first)." : "."));
             }));
-            return List.of(item, siteMap);
+            JMenuItem maps = new JMenuItem("SecretSweep: unpack source maps of selected scripts");
+            maps.addActionListener(e -> withResp.forEach(rr -> Workers.run(api, pool, () -> analyze(rr, true))));
+            return List.of(item, siteMap, maps);
         }
     }
 }
