@@ -28,6 +28,7 @@ filtering keep false positives low; secrets are **redacted** in reports.
 - **Passive scanner check** (Pro) + **Proxy recorder** that works in Community too.
 - Context menu: scan selected responses or **the whole site map**.
 - **20 new rules in 1.2**: Telegram bot tokens, Sentry DSNs, Mapbox secret tokens, Algolia admin keys, Datadog, New Relic, Cloudinary, DigitalOcean, Dropbox, HashiCorp Vault, Postman, PyPI, Docker Hub, Linear, Atlassian, HubSpot, Hugging Face, Supabase service-role keys, Okta and Twilio SID + auth token pairs.
+- **Reports & saved results** (new in 1.2.1): *Export report…* writes an HTML or Markdown report with the request/response evidence of every finding, and the results tables are saved in the Burp project file, so they are still there after a restart.
 
 ## How it works
 
@@ -77,7 +78,7 @@ Every issue includes a full description, remediation advice and highlighted requ
 | Automatic (Proxy-driven) analysis | ✅ | ✅ |
 | Scanner checks & issues in the Dashboard / Target tab | ✅ | — |
 
-Community users get every result in the extension's own table — use *Export CSV* to keep them.
+Every results table has **Export report…** (an HTML or Markdown report with the request/response evidence of each finding) and *Export CSV*. Results are also saved in the Burp project file and restored when Burp or the extension restarts (Community edition only has temporary projects, so export a report to keep them).
 
 ## Building from source
 

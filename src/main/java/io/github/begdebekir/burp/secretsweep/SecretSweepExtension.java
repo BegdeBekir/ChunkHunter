@@ -84,9 +84,11 @@ public class SecretSweepExtension implements BurpExtension {
         showInfo.addActionListener(e -> Ui.savePrefBool(api, "ss.info", showInfo.isSelected()));
         secrets = new ResultsTable(api, new String[]{"#", "Severity", "Type", "Value (redacted)", "Found in"},
                 new Class<?>[]{Integer.class, String.class, String.class, String.class, String.class});
+        secrets.persistIn("secrets");
         secrets.setColumnWidths(40, 70, 220, 260, 520);
         endpoints = new ResultsTable(api, new String[]{"#", "Endpoint", "Source"},
                 new Class<?>[]{Integer.class, String.class, String.class});
+        endpoints.persistIn("endpoints");
         endpoints.setColumnWidths(40, 520, 520);
         endpoints.addToolbarComponent(Ui.button("Copy all endpoints", e -> {
             StringBuilder sb = new StringBuilder();
