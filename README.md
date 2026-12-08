@@ -26,9 +26,17 @@ filtering keep false positives low; secrets are **redacted** in reports.
 - **Entropy filter** and placeholder detection (`YOUR_API_KEY`, `xxxx`, `example` …).
 - **Endpoint extraction** from JS: absolute URLs, `/api/...` paths, fetch/axios calls — "Copy all endpoints" in one click.
 - **Passive scanner check** (Pro) + **Proxy recorder** that works in Community too.
-- Context menu: scan selected responses or **the whole site map**.
+- Context menu: scan selected responses or **the in-scope site map**.
 - **20 new rules in 1.2**: Telegram bot tokens, Sentry DSNs, Mapbox secret tokens, Algolia admin keys, Datadog, New Relic, Cloudinary, DigitalOcean, Dropbox, HashiCorp Vault, Postman, PyPI, Docker Hub, Linear, Atlassian, HubSpot, Hugging Face, Supabase service-role keys, Okta and Twilio SID + auth token pairs.
 - **Reports & saved results** (new in 1.2.1): *Export report…* writes an HTML or Markdown report with the request/response evidence of every finding, and the results tables are saved in the Burp project file, so they are still there after a restart.
+
+## Compared with similar extensions
+
+Sensitive Discoverer, JS Miner and the TruffleHog / Gitleaks integrations also look for secrets. SecretSweep's emphasis is precision and zero set-up:
+
+- **54 service-specific rules** with an entropy filter and placeholder detection to keep false positives down.
+- **Endpoint extraction** from JavaScript in the same pass.
+- No external binaries: everything runs inside the extension, offline.
 
 ## How it works
 
@@ -51,7 +59,7 @@ deduplicated per host, redacted (`AKIA****…WXYZ`) and listed with their locati
 
 ## Usage
 
-Just browse — findings appear in the **SecretSweep** tab. For older traffic, right-click → **SecretSweep: scan the whole site map**.
+Just browse — findings appear in the **SecretSweep** tab. For older traffic, right-click → **SecretSweep: scan the in-scope site map** (add the target to *Target → Scope* first).
 
 ## Settings
 
@@ -79,6 +87,14 @@ Every issue includes a full description, remediation advice and highlighted requ
 | Scanner checks & issues in the Dashboard / Target tab | ✅ | — |
 
 Every results table has **Export report…** (an HTML or Markdown report with the request/response evidence of each finding) and *Export CSV*. Results are also saved in the Burp project file and restored when Burp or the extension restarts (Community edition only has temporary projects, so export a report to keep them).
+
+## Security and performance
+
+- **Burp networking only**: every request goes through Burp (upstream proxies, session handling rules and scope apply).
+- **No work on Burp's UI or HTTP threads**: network activity runs in background workers that stop when the extension is unloaded.
+- **Large projects**: evidence is kept in Burp temporary files, site-map walks are limited to the target scope.
+- **Hostile targets**: values from HTTP traffic are never rendered as HTML in the extension's UI, issues or reports.
+- **Offline**: no online service is needed; everything ships in the JAR.
 
 ## Building from source
 
@@ -136,7 +152,7 @@ build.sh / build.ps1                         one-command build without Maven
 | [HeaderHavoc](https://github.com/BegdeBekir/HeaderHavoc) | CORS misconfiguration & Host header injection scanner |
 | [CachePoison-Probe](https://github.com/BegdeBekir/CachePoison-Probe) | Web cache poisoning & web cache deception |
 | [RaceForge](https://github.com/BegdeBekir/RaceForge) | Race condition / TOCTOU tester (single-packet attack) |
-| [GraphQL-Raider](https://github.com/BegdeBekir/GraphQL-Raider) | GraphQL security testing & schema explorer |
+| [GraphQL-Auditor](https://github.com/BegdeBekir/GraphQL-Auditor) | GraphQL security testing & schema explorer |
 | **SecretSweep** (this one) | Secrets, API keys & endpoint discovery in responses |
 | [TakeoverWatch](https://github.com/BegdeBekir/TakeoverWatch) | Subdomain takeover detection (CNAME + fingerprints) |
 | [UploadBreaker](https://github.com/BegdeBekir/UploadBreaker) | File upload restriction bypass & RCE confirmation |

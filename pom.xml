@@ -7,7 +7,7 @@
 
     <groupId>io.github.begdebekir</groupId>
     <artifactId>secretsweep</artifactId>
-    <version>1.2.1</version>
+    <version>1.2.2</version>
     <packaging>jar</packaging>
     <name>SecretSweep</name>
     <description>Secrets, API keys and endpoint discovery in responses</description>

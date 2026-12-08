@@ -207,13 +207,14 @@ public class SecretSweepExtension implements BurpExtension {
             if (withResp.isEmpty()) return List.of();
             JMenuItem item = new JMenuItem("SecretSweep: scan selected responses (" + withResp.size() + ")");
             item.addActionListener(e -> withResp.forEach(rr -> Workers.run(api, pool, () -> analyze(rr))));
-            JMenuItem siteMap = new JMenuItem("SecretSweep: scan the whole site map");
+            JMenuItem siteMap = new JMenuItem("SecretSweep: scan the in-scope site map");
             siteMap.addActionListener(e -> Workers.run(api, pool, () -> {
                 Set<String> done = new LinkedHashSet<>();
-                for (HttpRequestResponse rr : api.siteMap().requestResponses()) {
+                for (HttpRequestResponse rr : api.siteMap().requestResponses(node -> api.scope().isInScope(node.url()))) {
                     if (rr.response() != null && scannable(rr.response()) && done.add(rr.request().url())) analyze(rr);
                 }
-                api.logging().logToOutput("SecretSweep: scanned " + done.size() + " site map responses.");
+                api.logging().logToOutput("SecretSweep: scanned " + done.size() + " in-scope site map responses"
+                        + (done.isEmpty() ? " (add the target to Target → Scope first)." : "."));
             }));
             return List.of(item, siteMap);
         }
