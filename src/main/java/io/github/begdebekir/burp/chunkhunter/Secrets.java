@@ -1,4 +1,4 @@
-package io.github.begdebekir.burp.secretsweep;
+package io.github.begdebekir.burp.chunkhunter;
 
 import java.util.ArrayList;
 import java.util.LinkedHashSet;
@@ -8,7 +8,7 @@ import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 
-/** Pure secret / endpoint detection rules. */
+/** Secret and endpoint detection rules, reused from SecretSweep (same patterns, entropy and placeholder filtering, redaction). */
 public final class Secrets {
     private Secrets() {}
 

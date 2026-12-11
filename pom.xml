@@ -1,17 +1,17 @@
 <?xml version="1.0" encoding="UTF-8"?>
-<!-- Maven build for IDEs (IntelliJ IDEA, Eclipse, VS Code) and CI. `mvn package` runs the self-tests and writes target/SecretSweep.jar -->
+<!-- Maven build for IDEs (IntelliJ IDEA, Eclipse, VS Code) and CI. `mvn package` runs the self-tests and writes target/ChunkHunter.jar -->
 <project xmlns="http://maven.apache.org/POM/4.0.0"
          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
          xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
     <modelVersion>4.0.0</modelVersion>
 
     <groupId>io.github.begdebekir</groupId>
-    <artifactId>secretsweep</artifactId>
-    <version>1.4.0</version>
+    <artifactId>chunkhunter</artifactId>
+    <version>2.0.0</version>
     <packaging>jar</packaging>
-    <name>SecretSweep</name>
-    <description>Secrets, API keys and endpoint discovery in responses</description>
-    <url>https://github.com/BegdeBekir/SecretSweep</url>
+    <name>ChunkHunter</name>
+    <description>Find and read the SPA JavaScript chunks your browser never loaded (webpack, Vite, Next.js)</description>
+    <url>https://github.com/BegdeBekir/ChunkHunter</url>
 
     <licenses>
         <license>
@@ -38,7 +38,7 @@
     </dependencies>
 
     <build>
-        <finalName>SecretSweep</finalName>
+        <finalName>ChunkHunter</finalName>
         <plugins>
             <plugin>
                 <groupId>org.apache.maven.plugins</groupId>
@@ -65,7 +65,7 @@
                                 <argument>-Djava.awt.headless=true</argument>
                                 <argument>-classpath</argument>
                                 <classpath/>
-                                <argument>io.github.begdebekir.burp.secretsweep.SelfTest</argument>
+                                <argument>io.github.begdebekir.burp.chunkhunter.SelfTest</argument>
                             </arguments>
                         </configuration>
                     </execution>

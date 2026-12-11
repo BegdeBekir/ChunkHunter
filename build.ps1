@@ -1,11 +1,11 @@
-# Builds SecretSweep.jar on Windows: downloads the Burp Montoya API (compile-only), compiles, runs the self-tests and packages the extension.
+# Builds ChunkHunter.jar on Windows: downloads the Burp Montoya API (compile-only), compiles, runs the self-tests and packages the extension.
 # Usage: .\build.ps1            (.\build.ps1 -SkipTests to skip the tests)
 param([switch]$SkipTests)
 $ErrorActionPreference = 'Stop'
 Set-Location $PSScriptRoot
 
-$Name = 'SecretSweep'
-$TestClass = 'io.github.begdebekir.burp.secretsweep.SelfTest'
+$Name = 'ChunkHunter'
+$TestClass = 'io.github.begdebekir.burp.chunkhunter.SelfTest'
 $ApiVersion = '2026.7'
 $ApiJar = "lib/montoya-api-$ApiVersion.jar"
 $ApiUrl = "https://repo1.maven.org/maven2/net/portswigger/burp/extensions/montoya-api/$ApiVersion/montoya-api-$ApiVersion.jar"

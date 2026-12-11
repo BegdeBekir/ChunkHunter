@@ -23,13 +23,13 @@ jobs:
         run: bash build.sh
       - uses: actions/upload-artifact@v5
         with:
-          name: SecretSweep
-          path: build/SecretSweep.jar
+          name: ChunkHunter
+          path: build/ChunkHunter.jar
       - name: Attach JAR to release
         if: startsWith(github.ref, 'refs/tags/v')
         env:
           GH_TOKEN: ${{ github.token }}
-        run: gh release upload "${GITHUB_REF_NAME}" build/SecretSweep.jar --clobber || gh release create "${GITHUB_REF_NAME}" build/SecretSweep.jar --generate-notes
+        run: gh release upload "${GITHUB_REF_NAME}" build/ChunkHunter.jar --clobber || gh release create "${GITHUB_REF_NAME}" build/ChunkHunter.jar --generate-notes
 
   maven:
     runs-on: ubuntu-latest

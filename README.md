@@ -1,11 +1,11 @@
 <div align="center">
 
-# SecretSweep
+# ChunkHunter
 
-**Passive secret and endpoint discovery in every response: 54 rules, entropy filtering, redacted reporting.**
+**Finds the JavaScript chunks a single-page app never loaded for you — admin, internal and feature-flagged code — and maps the routes, APIs and access checks inside them.**
 
-[![build](https://github.com/BegdeBekir/SecretSweep/actions/workflows/build.yml/badge.svg)](https://github.com/BegdeBekir/SecretSweep/actions/workflows/build.yml)
-[![release](https://img.shields.io/github/v/release/BegdeBekir/SecretSweep?label=release&color=orange)](https://github.com/BegdeBekir/SecretSweep/releases/latest)
+[![build](https://github.com/BegdeBekir/ChunkHunter/actions/workflows/build.yml/badge.svg)](https://github.com/BegdeBekir/ChunkHunter/actions/workflows/build.yml)
+[![release](https://img.shields.io/github/v/release/BegdeBekir/ChunkHunter?label=release&color=orange)](https://github.com/BegdeBekir/ChunkHunter/releases/latest)
 ![Burp Suite](https://img.shields.io/badge/Burp%20Suite-Montoya%20API-FF6633)
 ![Java](https://img.shields.io/badge/Java-17%2B-007396)
 [![License: MIT](https://img.shields.io/badge/License-MIT-green.svg)](LICENSE)
@@ -16,43 +16,55 @@
 
 ---
 
-SecretSweep passively scans every response that passes through Burp — HTML, JavaScript bundles, JSON, source maps —
-for **leaked credentials and API keys** and extracts **API endpoints and paths** from JavaScript. Entropy checks and placeholder
-filtering keep false positives low; secrets are **redacted** in reports.
+ChunkHunter finds the **JavaScript chunks a single-page application never loaded in your browser**. Modern SPAs
+split their code into chunks that are fetched on demand, and the bundler ships the **complete list of chunks to every
+user** — including the code of routes your role never visits: admin panels, internal tools, feature-flagged features.
+ChunkHunter reads that list from the bundler's runtime or build manifest (webpack chunk maps, Vite `manifest.json` and
+preload lists, Next.js `_buildManifest.js`, Angular lazy routes), marks every chunk **loaded** or **unloaded**, fetches
+the unloaded ones on request, and extracts the client routes, API endpoints, role / permission / feature-flag checks,
+source maps and (masked) secrets they contain. A diff view shows what exists **only** in code the browser never loaded:
+the hidden attack surface to test for broken access control.
 
 ## Features
 
-- **54 detection rules** including AWS access/secret keys, Google API & OAuth secrets, service-account keys, Firebase URLs, Stripe, Slack tokens & webhooks, Discord webhooks, GitHub (classic + fine-grained), GitLab, npm, OpenAI, Anthropic, Twilio, SendGrid, Mailgun, Mailchimp, Shopify, Square, Braintree, Heroku, Azure connection strings & SAS tokens, private keys, DB connection strings, basic-auth URLs, JWTs, generic `secret = "…"` assignments, internal IPs, source maps.
-- **Entropy filter** and placeholder detection (`YOUR_API_KEY`, `xxxx`, `example` …).
-- **Endpoint extraction** from JS: absolute URLs, `/api/...` paths, fetch/axios calls — "Copy all endpoints" in one click.
-- **Passive scanner check** (Pro) + **Proxy recorder** that works in Community too.
-- Context menu: scan selected responses or **the in-scope site map**.
-- **Source map unpacking** (new in 1.4): a JavaScript source map (`.map`) that passes through Burp is unpacked and **every original file** in its `sourcesContent` is scanned for secrets and endpoints — config files, comments and server constants that minification removed. The *Found in* column names the map and the original file (`app.js.map → src/config/deploy.js`). Right-click → *unpack source maps of selected scripts* fetches the map a script points to; *Fetch source maps of in-scope scripts* does it automatically (off by default, so the passive mode sends no requests).
-- **20 new rules in 1.2**: Telegram bot tokens, Sentry DSNs, Mapbox secret tokens, Algolia admin keys, Datadog, New Relic, Cloudinary, DigitalOcean, Dropbox, HashiCorp Vault, Postman, PyPI, Docker Hub, Linear, Atlassian, HubSpot, Hugging Face, Supabase service-role keys, Okta and Twilio SID + auth token pairs.
-- **Reports & saved results** (new in 1.2.1): *Export report…* writes an HTML or Markdown report with the request/response evidence of every finding, and the results tables are saved in the Burp project file, so they are still there after a restart.
+- **Reconstructs the full chunk list** from the webpack runtime (`__webpack_require__.u`, `jsonpScriptSrc`, minified and automatic public paths), Vite `manifest.json`, `__vite__mapDeps` / `import()` lists, Angular lazy routes, and the Next.js `_buildManifest.js` / `_ssgManifest.js` (with the page route each chunk serves).
+- **Loaded vs unloaded**: every chunk is compared with what passed through the Proxy (and the site map), so you see exactly which code your session never received.
+- **Fetches only the unloaded chunks**, on an explicit action: same origin as the chunk map only (CDN / other-origin entries are never requested), in scope, with a request budget and delay; fetched chunks are added to the site map.
+- **Extraction per chunk**: client routes from router definitions, API endpoints and URLs, role / permission / feature-flag strings and route-guard names, source-map references, and secrets (SecretSweep's rules and confidence logic, always masked).
+- **Diff view — "Only in unloaded chunks"**: routes, endpoints and checks that appear in no script the browser loaded.
+- **Chunk map tree**: manifest → chunk (loaded / unloaded / fetched / other origin) → findings.
+- Optional probing of the same-origin build manifests the app points to (Vite `manifest.json`, Next.js `_buildManifest.js`), Burp issues, HTML / Markdown report export, everything saved in the project.
 
 ## Compared with similar extensions
 
-Sensitive Discoverer, JS Miner and the TruffleHog / Gitleaks integrations also look for secrets. SecretSweep's emphasis is precision and zero set-up:
+JS Miner, JS Link Finder, JSpector, JavaScript secret scanners and Burp's own passive checks analyse the JavaScript that **already passed through the proxy**. In a code-split single-page application that is only the code of the routes your session visited. ChunkHunter is built for the rest:
 
-- **54 service-specific rules** with an entropy filter and placeholder detection to keep false positives down.
-- **Endpoint extraction** from JavaScript in the same pass.
-- **Source map unpacking**: the original files inside `.map` files are scanned one by one.
-- No external binaries: everything runs inside the extension, offline.
+- It **reconstructs the complete chunk list** from the bundler's runtime or build manifest (webpack, Vite, Next.js, Angular) and shows which chunks the browser **never loaded**; none of the rivals reads chunk maps.
+- It **fetches only those unloaded chunks**, same origin and in scope, with a budget — rivals never request code that was not loaded.
+- Its **diff view** separates attack surface that exists **only** in unloaded code (admin routes, internal APIs, role and feature-flag names) from what the loaded code already exposes.
 
 ## How it works
 
-Each rule is a bounded regular expression (no catastrophic backtracking) with optional minimum entropy. Matches are
-deduplicated per host, redacted (`AKIA****…WXYZ`) and listed with their location.
+1. **Passive** — while you browse, every proxied JavaScript / HTML / JSON response is checked for a chunk map. The chunks it lists are recorded and compared with Proxy traffic: **LOADED** (the browser requested it) or **UNLOADED** (it never did). Chunks on another origin are marked **OTHER ORIGIN** and never fetched. No request is sent.
+2. **Fetch** — right-click any request of the application → **ChunkHunter: fetch unloaded chunks of *origin***. ChunkHunter optionally probes the build manifests the app points to, then requests each unloaded same-origin chunk once (your session's cookie and User-Agent, budget and delay applied). Chunks found inside fetched chunks are followed.
+3. **Extract & diff** — each fetched chunk is mined for routes, API endpoints, access checks, source maps and secrets. A finding is **only in unloaded** when the value appears in no script the browser loaded.
+
+| Chunk state | Meaning |
+|---|---|
+| **LOADED** | The browser requested this chunk (seen in Proxy / site map). |
+| **UNLOADED** | Listed in the chunk map, never requested — the interesting ones. |
+| **FETCHED (WAS UNLOADED)** | ChunkHunter downloaded it on your request. |
+| **OTHER ORIGIN** | Listed but hosted on another origin (e.g. a CDN): never fetched. |
+| **OUT OF SCOPE** | Outside Burp's target scope: never fetched. |
 
 ## Installation
 
 ### Prebuilt JAR (recommended)
 
-1. Download **`SecretSweep.jar`** from the [latest release](https://github.com/BegdeBekir/SecretSweep/releases/latest).
+1. Download **`ChunkHunter.jar`** from the [latest release](https://github.com/BegdeBekir/ChunkHunter/releases/latest).
 2. In Burp Suite open **Extensions → Installed → Add**.
 3. Set **Extension type** to **Java**, select the downloaded JAR and click **Next**.
-4. The extension loads without errors and a **SecretSweep** tab appears in Burp's main window.
+4. The extension loads without errors and a **ChunkHunter** tab appears in Burp's main window.
 
 ### Requirements
 
@@ -61,24 +73,28 @@ deduplicated per host, redacted (`AKIA****…WXYZ`) and listed with their locati
 
 ## Usage
 
-Just browse — findings appear in the **SecretSweep** tab. For older traffic, right-click → **SecretSweep: scan the in-scope site map** (add the target to *Target → Scope* first).
-To read the original sources of a bundle, right-click the script → **SecretSweep: unpack source maps of selected scripts**.
+1. Add the target to **Target → Scope** and browse the application through Burp with your (low-privileged) account.
+2. Open the **ChunkHunter** tab: the **Chunk map** tree lists each chunk map found and its chunks, loaded or unloaded.
+3. Right-click any request of the application → **ChunkHunter: fetch unloaded chunks of *origin*** (or press **Fetch unloaded chunks (all origins)**).
+4. Review **Only in unloaded chunks**: routes and API endpoints that exist only in code you were never served. Replay them with your session (Repeater) to test access control. **All findings** lists everything, with the chunk as evidence.
+5. Traffic captured before the extension was loaded: select the app's HTML / JavaScript responses → **ChunkHunter: find chunk maps in selected responses**.
 
 ## Settings
 
-| Setting | Description |
-|---|---|
-| In-scope traffic only | Limit the recorder to scope |
-| Show informational findings | JWTs, internal IPs and source maps |
-| Fetch source maps of in-scope scripts | Request the `.map` a script points to (one request per map, default off) |
+- **In-scope only (read and fetch)** — on by default; only in-scope responses are read and only in-scope chunks fetched.
+- **Fetch unloaded chunks automatically** — off by default; when on, newly found unloaded same-origin chunks are fetched without a menu action.
+- **Probe for build manifests** — on the explicit fetch action, request the same-origin Vite `manifest.json` / Next.js `_buildManifest.js` the app points to (once each).
+- **Report Burp issues** — Info issue per chunk map with new routes/endpoints; Medium/High (Low tentative) issues for secrets.
+- **Max requests per run** (default 100) and **Delay between requests** (default 150 ms).
+
+Burp issues need Burp Suite Professional; chunk discovery, fetching, the tables, the tree and report export work in Community.
 
 Settings are stored with Burp's extension preferences and survive restarts.
 
 ## Reported issues
 
-| Issue | Severity |
-|---|---|
-| *Rule* disclosed (SecretSweep) | High / Medium / Info depending on the rule |
+- **Unloaded application chunks reveal N routes/endpoints** (Information) — the chunk map lists chunks the browser never loaded; fetched, they reveal routes, API endpoints and access checks that appear in no loaded script.
+- ***Secret type* in unloaded JavaScript chunk** (High / Medium; Low tentative) — a secret (SecretSweep rules, masked) in a chunk the application never loaded for the user.
 
 Every issue includes a full description, remediation advice and highlighted request/response evidence.
 
@@ -86,9 +102,7 @@ Every issue includes a full description, remediation advice and highlighted requ
 
 | Capability | Professional | Community |
 |---|:---:|:---:|
-| SecretSweep tab and context-menu actions | ✅ | ✅ |
-| Automatic analysis of Proxy traffic (scans every response (and source maps)) | ✅ | ✅ |
-| Passive scan check (secret rules on every response) | ✅ | — |
+| ChunkHunter tab and context-menu actions | ✅ | ✅ |
 | Issues in the Dashboard / Target tab | ✅ | — |
 
 Every results table has **Export report…** (an HTML or Markdown report with the request/response evidence of each finding) and *Export CSV*. Results are also saved in the Burp project file and restored when Burp or the extension restarts (Community edition only has temporary projects, so export a report to keep them).
@@ -104,11 +118,11 @@ Every results table has **Export report…** (an HTML or Markdown report with th
 ## Building from source
 
 Requires a JDK **17 or newer** (`javac`, `jar` on `PATH`). Nothing else: the build script downloads the Montoya API from Maven Central,
-compiles, runs the self-tests and writes `build/SecretSweep.jar`.
+compiles, runs the self-tests and writes `build/ChunkHunter.jar`.
 
 ```bash
-git clone https://github.com/BegdeBekir/SecretSweep.git
-cd SecretSweep
+git clone https://github.com/BegdeBekir/ChunkHunter.git
+cd ChunkHunter
 ./build.sh          # Linux, macOS, Git Bash
 ```
 
@@ -122,20 +136,20 @@ The repository is a standard Maven project (`pom.xml`), so it opens directly in 
 *File → Open →* select the cloned folder. The Montoya API is a `provided` dependency — compiled against, never bundled.
 
 ```bash
-mvn package         # compiles, runs the self-tests, writes target/SecretSweep.jar
+mvn package         # compiles, runs the self-tests, writes target/ChunkHunter.jar
 mvn package -DskipTests
 ```
 
-The Java package is `io.github.begdebekir.burp.secretsweep` (reverse-DNS of the author's GitHub Pages domain), so it never clashes with
+The Java package is `io.github.begdebekir.burp.chunkhunter` (reverse-DNS of the author's GitHub Pages domain), so it never clashes with
 other extensions loaded in the same Burp instance.
 
 The detection logic lives in plain Java classes that are covered by `src/test/java/.../SelfTest.java`; the same tests run in
-[GitHub Actions](https://github.com/BegdeBekir/SecretSweep/actions) on every push.
+[GitHub Actions](https://github.com/BegdeBekir/ChunkHunter/actions) on every push.
 
 ### Project layout
 
 ```
-src/main/java/io/github/begdebekir/burp/secretsweep/    extension + detection logic
+src/main/java/io/github/begdebekir/burp/chunkhunter/    extension + detection logic
 src/main/java/io/github/begdebekir/burp/common/   shared helpers (results table, issues, HTTP, similarity, JSON)
 src/test/java/                               dependency-free self-tests
 pom.xml                                      Maven build (IDE import, `mvn package`)
@@ -146,21 +160,21 @@ build.sh / build.ps1                         one-command build without Maven
 
 | Extension | What it does |
 |---|---|
-| [AuthGuard](https://github.com/BegdeBekir/AuthGuard) | Autorize-style IDOR / broken access control detection |
-| [JWT-Forge](https://github.com/BegdeBekir/JWT-Forge) | JWT editor, cracker and automatic JWT attack scanner |
-| [OAuth-Auditor](https://github.com/BegdeBekir/OAuth-Auditor) | OAuth 2.0 / OIDC misconfiguration and redirect_uri bypass tester |
-| [ForbiddenBreaker](https://github.com/BegdeBekir/ForbiddenBreaker) | 401 / 403 access-restriction bypass tester |
-| [ReflectScope](https://github.com/BegdeBekir/ReflectScope) | Context-aware reflected input & XSS surface mapper |
+| [WriteProof](https://github.com/BegdeBekir/WriteProof) | Verify broken access control on writes (POST/PUT/PATCH/DELETE) by reading the resource back |
+| [SessionLifecycle](https://github.com/BegdeBekir/SessionLifecycle) | Verify sessions/tokens die on logout, password change, expiry, fixation and refresh reuse |
+| [ScopeMatrix](https://github.com/BegdeBekir/ScopeMatrix) | Test if an API enforces OAuth token scope, audience, client and expiry (token × endpoint) |
+| [ForbiddenMapper](https://github.com/BegdeBekir/ForbiddenMapper) | Map the content behind a 401/403 and find children where access control is not enforced |
+| [InputTrail](https://github.com/BegdeBekir/InputTrail) | Map where an input resurfaces across the app: stored XSS and CSV injection sinks |
 | [TemplateTrap](https://github.com/BegdeBekir/TemplateTrap) | SSTI detection and template-engine fingerprinting |
-| [SSRF-Hunter](https://github.com/BegdeBekir/SSRF-Hunter) | Out-of-band SSRF & open-redirect detection with Collaborator |
-| [ParamPhantom](https://github.com/BegdeBekir/ParamPhantom) | Hidden parameter discovery & mass assignment |
-| [HeaderHavoc](https://github.com/BegdeBekir/HeaderHavoc) | CORS misconfiguration & Host header injection scanner |
-| [CachePoison-Probe](https://github.com/BegdeBekir/CachePoison-Probe) | Web cache poisoning & web cache deception |
-| [RaceForge](https://github.com/BegdeBekir/RaceForge) | Race condition / TOCTOU tester (single-packet attack) |
-| [GraphQL-Auditor](https://github.com/BegdeBekir/GraphQL-Auditor) | GraphQL security testing & schema explorer |
-| **SecretSweep** (this one) | Secrets, API keys & endpoint discovery in responses |
+| [SSRF-Pivot](https://github.com/BegdeBekir/SSRF-Pivot) | Map what a confirmed SSRF can reach and test whether its URL filter is consistent |
+| [PropertyScope](https://github.com/BegdeBekir/PropertyScope) | Find over-exposed and mass-assignable JSON object properties (OWASP API3:2023) |
+| [ResetPoison](https://github.com/BegdeBekir/ResetPoison) | Prove password-reset link poisoning with Burp Collaborator, one host input at a time |
+| [CacheKey-Mapper](https://github.com/BegdeBekir/CacheKey-Mapper) | Map what a web cache keys on: params, query, path case, slash, Host port, headers, TTL |
+| [RaceForge](https://github.com/BegdeBekir/RaceForge) | Find race candidates, confirm races by state read-back, test attempt-limit bypass races |
+| [GraphQL-AccessMatrix](https://github.com/BegdeBekir/GraphQL-AccessMatrix) | Role-based access-control matrix for GraphQL operations, fields and Relay objects |
+| **ChunkHunter** (this one) | Find and read the SPA JavaScript chunks your browser never loaded (webpack, Vite, Next.js) |
 | [TakeoverWatch](https://github.com/BegdeBekir/TakeoverWatch) | Subdomain takeover detection (CNAME + fingerprints) |
-| [UploadBreaker](https://github.com/BegdeBekir/UploadBreaker) | File upload restriction bypass & RCE confirmation |
+| [UploadExposure](https://github.com/BegdeBekir/UploadExposure) | Audit stored uploads: access control, predictable names, headers, EXIF, signed URLs |
 
 ## Legal disclaimer
 
