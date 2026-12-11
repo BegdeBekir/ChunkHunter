@@ -30,7 +30,7 @@ the hidden attack surface to test for broken access control.
 - **Reconstructs the full chunk list** from the webpack runtime (`__webpack_require__.u`, `jsonpScriptSrc`, minified and automatic public paths), Vite `manifest.json`, `__vite__mapDeps` / `import()` lists, Angular lazy routes, and the Next.js `_buildManifest.js` / `_ssgManifest.js` (with the page route each chunk serves).
 - **Loaded vs unloaded**: every chunk is compared with what passed through the Proxy (and the site map), so you see exactly which code your session never received.
 - **Fetches only the unloaded chunks**, on an explicit action: same origin as the chunk map only (CDN / other-origin entries are never requested), in scope, with a request budget and delay; fetched chunks are added to the site map.
-- **Extraction per chunk**: client routes from router definitions, API endpoints and URLs, role / permission / feature-flag strings and route-guard names, source-map references, and secrets (SecretSweep's rules and confidence logic, always masked).
+- **Extraction per chunk**: client routes from router definitions, API endpoints and URLs, role / permission / feature-flag strings and route-guard names, source-map references, and secrets (built-in secret rules with entropy and confidence checks, always masked).
 - **Diff view — "Only in unloaded chunks"**: routes, endpoints and checks that appear in no script the browser loaded.
 - **Chunk map tree**: manifest → chunk (loaded / unloaded / fetched / other origin) → findings.
 - Optional probing of the same-origin build manifests the app points to (Vite `manifest.json`, Next.js `_buildManifest.js`), Burp issues, HTML / Markdown report export, everything saved in the project.
@@ -94,7 +94,7 @@ Settings are stored with Burp's extension preferences and survive restarts.
 ## Reported issues
 
 - **Unloaded application chunks reveal N routes/endpoints** (Information) — the chunk map lists chunks the browser never loaded; fetched, they reveal routes, API endpoints and access checks that appear in no loaded script.
-- ***Secret type* in unloaded JavaScript chunk** (High / Medium; Low tentative) — a secret (SecretSweep rules, masked) in a chunk the application never loaded for the user.
+- ***Secret type* in unloaded JavaScript chunk** (High / Medium; Low tentative) — a secret (masked) in a chunk the application never loaded for the user.
 
 Every issue includes a full description, remediation advice and highlighted request/response evidence.
 
