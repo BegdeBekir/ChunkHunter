@@ -190,6 +190,39 @@ public final class SelfTest {
         m.clear();
         T.check("clear forgets everything", m.report().isEmpty() && m.origins().isEmpty());
 
+        // ---- model: damaged lines are counted (the extension logs them), failures counted, manifest lookup
+        T.eq("decode counts a damaged line", 1, new Model().decode("chunkhunter-model 1\nM\tNOT_A_KIND\tx\ty\n"));
+        T.eq("decode of foreign text skips nothing", 0, new Model().decode("not a model"));
+        Model fm = new Model();
+        ChunkMaps.ChunkMap fmap = first(ChunkMaps.find("http://h/app/static/js/runtime.js", wp5), ChunkMaps.Kind.WEBPACK);
+        fm.merge(fmap, "http://h");
+        T.check("hasManifest finds a recorded chunk map", fm.hasManifest(ChunkMaps.Kind.WEBPACK, "http://h/app/static/js/runtime.js?v=2"));
+        T.check("hasManifest: other kind is another map", !fm.hasManifest(ChunkMaps.Kind.VITE_MANIFEST, "http://h/app/static/js/runtime.js"));
+        Model.Chunk fc = fm.unloaded("http://h").get(0);
+        fm.claim(fc);
+        fm.setStatus(fc, Model.Status.FAILED, 500);
+        T.eq("counts report fetch failures", 1, fm.counts()[4]);
+
+        // ---- bounded caches (memory on large projects)
+        java.util.Map<String, String> lru = Bounded.map(3);
+        for (String k : List.of("a", "b", "c")) lru.put(k, k);
+        lru.get("a");
+        lru.put("d", "d");
+        T.eq("bounded map keeps its cap", 3, lru.size());
+        T.check("bounded map drops the least recently used entry", !lru.containsKey("b") && lru.containsKey("a") && lru.containsKey("d"));
+        Set<Integer> bs = Bounded.set(100);
+        for (int i = 0; i < 1000; i++) bs.add(i);
+        T.eq("bounded set keeps its cap", 100, bs.size());
+        T.check("bounded set keeps the newest", bs.contains(999) && !bs.contains(0));
+
+        // ---- secret rule wording: provider-neutral labels for model-provider keys
+        String providerKey = j("sk-", "ant-", "api03-", "Zq8Xw2Lm4Np6Rt1Vb3Yc5Hd7Jf9Kg0Ms2Pu4Qw6Er8Ty1Ui3Op5As7Df9Gh0Jk2Lz4Xc6Vb8Nm1Qa3Ws5Ed7Rf9Tg0Yh2Uj4Ik6Ol8P");
+        List<Secrets.Match> pk = Secrets.scan("const k=\"" + providerKey + "\";", 5);
+        T.check("model-provider key labelled \"AI provider API key\"", pk.stream().anyMatch(x -> x.rule().name().equals("AI provider API key")));
+        T.check("every sk- key rule has a provider-neutral label", Secrets.RULES.stream()
+                .filter(r -> r.pattern().pattern().contains("bsk-")).allMatch(r -> r.name().startsWith("AI provider API key")));
+        T.eq("two provider-neutral key rules", 2L, Secrets.RULES.stream().filter(r -> r.name().startsWith("AI provider API key")).count());
+
         T.done();
     }
 }

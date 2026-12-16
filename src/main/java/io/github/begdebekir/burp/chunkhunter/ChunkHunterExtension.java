@@ -3,6 +3,7 @@ package io.github.begdebekir.burp.chunkhunter;
 import burp.api.montoya.BurpExtension;
 import burp.api.montoya.MontoyaApi;
 import burp.api.montoya.core.ToolType;
+import burp.api.montoya.http.Http;
 import burp.api.montoya.http.handler.HttpHandler;
 import burp.api.montoya.http.handler.HttpRequestToBeSent;
 import burp.api.montoya.http.handler.HttpResponseReceived;
@@ -12,8 +13,15 @@ import burp.api.montoya.http.message.HttpRequestResponse;
 import burp.api.montoya.http.message.MimeType;
 import burp.api.montoya.http.message.requests.HttpRequest;
 import burp.api.montoya.http.message.responses.HttpResponse;
+import burp.api.montoya.scanner.AuditResult;
+import burp.api.montoya.scanner.ConsolidationAction;
+import burp.api.montoya.scanner.audit.insertionpoint.AuditInsertionPoint;
+import burp.api.montoya.scanner.audit.issues.AuditIssue;
 import burp.api.montoya.scanner.audit.issues.AuditIssueConfidence;
 import burp.api.montoya.scanner.audit.issues.AuditIssueSeverity;
+import burp.api.montoya.scanner.scancheck.ActiveScanCheck;
+import burp.api.montoya.scanner.scancheck.PassiveScanCheck;
+import burp.api.montoya.scanner.scancheck.ScanCheckType;
 import burp.api.montoya.ui.contextmenu.ContextMenuEvent;
 import burp.api.montoya.ui.contextmenu.ContextMenuItemsProvider;
 import io.github.begdebekir.burp.common.Issues;
@@ -40,21 +48,43 @@ import java.util.concurrent.ExecutorService;
 import java.util.concurrent.atomic.AtomicInteger;
 
 /**
- * ChunkHunter — finds the JavaScript chunks of a single-page application that the browser never loaded.
+ * ChunkHunter – finds the JavaScript chunks of a single-page application that the browser never loaded.
  *
  * <p>Code-split SPAs ship the complete list of their chunks to every user, inside the bundler's runtime or build
  * manifest (webpack chunk maps, Vite manifest / preload lists, Next.js build manifest, Angular lazy routes). The
  * chunks for routes the tester's role never visits — admin panels, internal tools, feature-flagged features — are
- * never requested, so tools that only analyse proxied JavaScript never see them. ChunkHunter reconstructs that list
- * passively, marks each chunk as loaded or unloaded, and on an explicit action fetches the unloaded ones (same origin
- * only, in scope, with a budget and a delay) and extracts routes, API endpoints, access checks, source maps and masked
- * secrets — highlighting what exists <i>only</i> in code the browser never loaded.</p>
+ * never requested, so tools that only analyse proxied JavaScript never see them. ChunkHunter reconstructs that list,
+ * marks each chunk as loaded or unloaded, fetches the unloaded ones (same origin only, in scope, with a budget and a
+ * delay) and extracts routes, API endpoints, access checks, source maps and masked secrets — highlighting what exists
+ * <i>only</i> in code the browser never loaded.</p>
+ *
+ * <p>Where the work happens:</p>
+ * <ul>
+ *   <li>{@link Recorder} (HTTP handler) only records lightweight facts: the URLs the browser loaded through the Proxy
+ *       and, per origin, the browser's User-Agent and Cookie header. It never reads or parses a body.</li>
+ *   <li>{@link Passive} (passive scan check) reads responses Burp already captured: chunk maps and build-manifest
+ *       pointers, the routes/endpoints of loaded code, and — when another Burp tool captured a chunk the browser never
+ *       loaded — the routes, endpoints, access checks and secrets inside it. It never sends a request.</li>
+ *   <li>{@link Active} (active scan check, per request) fetches the unloaded chunks of the scanned request's origin
+ *       through Burp's scanner. The context-menu action runs the same engine ({@link Run}) on demand.</li>
+ * </ul>
+ * <p>No HTTP message is kept in a long-lived collection: the model holds URL strings, the caches are size-capped
+ * ({@link Bounded}) and table evidence lives in temp files ({@link ResultsTable}).</p>
  */
 public class ChunkHunterExtension implements BurpExtension {
-    static final String NAME = "ChunkHunter";
+    /** Shown in Burp's Extensions list and the BApp Store; the tab keeps the short name. */
+    static final String NAME = "ChunkHunter \u2013 Unloaded JavaScript Chunk Finder";
+    static final String TAB = "ChunkHunter";
     static final String MODEL_KEY = "chunkhunter.model";
     static final int MAX_BODY = 8 * 1024 * 1024;
-    static final int MAX_KNOWN = 50_000;
+    /** Routes/endpoints remembered per origin for the "only in unloaded chunks" diff. */
+    static final int MAX_KNOWN = 20_000;
+    /** Origins whose loaded routes / browser headers are remembered (least recently used dropped first). */
+    static final int MAX_ORIGINS = 100;
+    /** Finding keys remembered to avoid duplicate rows and issues. */
+    static final int MAX_REPORTED = 100_000;
+    /** Site map entries read per origin on an explicit fetch (chunk-map discovery without the passive scanner). */
+    static final int MAX_SITEMAP_READ = 2_000;
 
     static final String BG = "Single-page applications split their JavaScript into chunks that are loaded on demand. The bundler "
             + "ships the complete list of chunks to every user, so the code of routes a user never visits (admin panels, internal "
@@ -65,21 +95,33 @@ public class ChunkHunterExtension implements BurpExtension {
             + "who may use it (separate builds or server-side gating of chunk delivery). Remove secrets from client code, then revoke "
             + "and rotate them.";
 
+    /**
+     * Every setting the engine needs, read from the Swing components on the event thread only. Workers, the scan checks
+     * and the HTTP handler receive this immutable snapshot, so no Swing component is ever read off the EDT.
+     */
+    record Settings(boolean scopeOnly, boolean probeManifests, boolean reportIssues, int maxChunks, int delayMs) {
+        static final Settings DEFAULTS = new Settings(true, true, true, 100, 150);
+    }
+
+    /** Latest snapshot, refreshed on the EDT whenever a setting changes; read by the scan checks and the handler. */
+    private volatile Settings current = Settings.DEFAULTS;
+
     private MontoyaApi api;
     private ExecutorService pool;
     private final Model model = new Model();
     private final AtomicInteger counter = new AtomicInteger();
-    private final AtomicInteger newCount = new AtomicInteger();
-    private final Map<String, Set<String>> known = new ConcurrentHashMap<>();
-    private final Set<String> reported = ConcurrentHashMap.newKeySet();
-    private final Map<String, String[]> templates = new ConcurrentHashMap<>();
+    /** origin → routes/endpoints present in code the browser loaded (bounded: MAX_ORIGINS × MAX_KNOWN short strings). */
+    private final Map<String, Set<String>> known = Bounded.map(MAX_ORIGINS);
+    /** "origin|type|value" of every finding already reported (bounded). */
+    private final Set<String> reported = Bounded.set(MAX_REPORTED);
+    /** origin → {User-Agent, Cookie} of the browser, so fetched chunks are requested like the browser would. */
+    private final Map<String, String[]> templates = Bounded.map(MAX_ORIGINS);
 
-    private ResultsTable findings;
-    private ResultsTable diff;
-    private JTree tree;
-    private DefaultTreeModel treeModel;
+    private volatile ResultsTable findings;
+    private volatile ResultsTable diff;
+    private volatile JTree tree;
+    private volatile DefaultTreeModel treeModel;
     private JCheckBox scopeOnly;
-    private JCheckBox autoFetch;
     private JCheckBox probeManifests;
     private JCheckBox reportIssues;
     private JSpinner maxChunks;
@@ -93,94 +135,127 @@ public class ChunkHunterExtension implements BurpExtension {
         this.api = api;
         api.extension().setName(NAME);
         pool = Workers.pool(api, "chunkhunter", 3);
+        current = savedSettings();
         try {
-            model.decode(api.persistence().extensionData().getString(MODEL_KEY));
+            int damaged = model.decode(api.persistence().extensionData().getString(MODEL_KEY));
+            if (damaged > 0) api.logging().logToError(TAB + ": " + damaged + " damaged line(s) of the saved chunk map were skipped.");
         } catch (Throwable t) {
-            api.logging().logToError(NAME + ": could not restore the chunk map: " + t);
+            api.logging().logToError(TAB + ": could not restore the chunk map: " + t, t);
         }
         SwingUtilities.invokeLater(() -> {
             JComponent ui = buildUi();
             Ui.themed(api, ui);
-            api.userInterface().registerSuiteTab(NAME, ui);
+            api.userInterface().registerSuiteTab(TAB, ui);
             ready = true;
             // Rows restored from the project are added on the EDT; rebuild the dedupe set and tree after them.
             Ui.later(() -> { restoreReported(); refreshUi(); });
         });
         api.http().registerHttpHandler(new Recorder());
+        api.scanner().registerPassiveScanCheck(new Passive(), ScanCheckType.PER_REQUEST);
+        api.scanner().registerActiveScanCheck(new Active(), ScanCheckType.PER_REQUEST);
         api.userInterface().registerContextMenuItemsProvider(new Menu());
         api.extension().registerUnloadingHandler(() -> {
             saveModel();
-            if (findings != null) findings.saveNow();
-            if (diff != null) diff.saveNow();
+            ResultsTable f = findings, d = diff;
+            if (f != null) f.saveNow();
+            if (d != null) d.saveNow();
             if (pool != null) pool.shutdownNow();
+            known.clear();
+            reported.clear();
+            templates.clear();
         });
-        api.logging().logToOutput(NAME + " loaded — browse the application through Burp; chunk maps are read passively. "
-                + "Right-click a request of the app and choose \"ChunkHunter: fetch unloaded chunks\" to download the chunks "
-                + "the browser never loaded.");
+        api.logging().logToOutput(NAME + " loaded — browse the application through Burp. Chunk maps are read by the passive "
+                + "scanner; right-click a request of the app and choose \"ChunkHunter: fetch unloaded chunks\" (or run an "
+                + "active scan) to download the chunks the browser never loaded.");
     }
 
-    // ------------------------------------------------------------------ UI
+    // ------------------------------------------------------------------ settings and UI
+
+    private Settings savedSettings() {
+        return new Settings(Ui.prefBool(api, "ch.scope", true), Ui.prefBool(api, "ch.probe", true), Ui.prefBool(api, "ch.issues", true),
+                clamp(parseInt(Ui.pref(api, "ch.max", "100"), 100), 1, 5000), clamp(parseInt(Ui.pref(api, "ch.delay", "150"), 150), 0, 10000));
+    }
+
+    /** Reads every setting from the Swing components. Must be called on the EDT. */
+    private Settings settings() {
+        if (maxChunks == null) return current;
+        return new Settings(scopeOnly.isSelected(), probeManifests.isSelected(), reportIssues.isSelected(),
+                (Integer) maxChunks.getValue(), (Integer) delayMs.getValue());
+    }
 
     private JComponent buildUi() {
-        scopeOnly = new JCheckBox("In-scope only (read and fetch)", Ui.prefBool(api, "ch.scope", true));
-        autoFetch = new JCheckBox("Fetch unloaded chunks automatically", Ui.prefBool(api, "ch.auto", false));
-        autoFetch.setToolTipText("Off by default. When on, newly discovered unloaded chunks of in-scope origins are fetched "
-                + "without a context-menu action (same origin only, within the budget).");
-        probeManifests = new JCheckBox("Probe for build manifests (Vite manifest.json, Next.js _buildManifest.js)", Ui.prefBool(api, "ch.probe", true));
-        probeManifests.setToolTipText("On the explicit fetch action only: request the same-origin build manifest locations the "
-                + "application points to, once each.");
-        reportIssues = new JCheckBox("Report Burp issues", Ui.prefBool(api, "ch.issues", true));
-        maxChunks = new JSpinner(new SpinnerNumberModel(parseInt(Ui.pref(api, "ch.max", "100"), 100), 1, 5000, 10));
-        delayMs = new JSpinner(new SpinnerNumberModel(parseInt(Ui.pref(api, "ch.delay", "150"), 150), 0, 10000, 50));
+        Settings s = current;
+        scopeOnly = new JCheckBox("In-scope only (read and fetch)", s.scopeOnly());
+        probeManifests = new JCheckBox("Probe for build manifests (Vite manifest.json, Next.js _buildManifest.js)", s.probeManifests());
+        probeManifests.setToolTipText("When fetching (context menu or active scan): request the same-origin build manifest "
+                + "locations the application points to, once each.");
+        reportIssues = new JCheckBox("Report Burp issues", s.reportIssues());
+        maxChunks = new JSpinner(new SpinnerNumberModel(s.maxChunks(), 1, 5000, 10));
+        maxChunks.setToolTipText("Upper bound of requests for one context-menu run or one active-scan check of a request.");
+        delayMs = new JSpinner(new SpinnerNumberModel(s.delayMs(), 0, 10000, 50));
         stats = new JLabel();
         notice = Ui.plainLabel(" ");
+        Runnable refresh = () -> current = settings();
+        for (JCheckBox b : new JCheckBox[]{scopeOnly, probeManifests, reportIssues}) b.addItemListener(e -> refresh.run());
+        maxChunks.addChangeListener(e -> refresh.run());
+        delayMs.addChangeListener(e -> refresh.run());
+        current = settings();
+
         JButton save = Ui.button("Save settings", e -> saveSettings());
         JButton fetchAll = Ui.button("Fetch unloaded chunks (all origins)", e -> {
+            Settings snap = settings();
             Set<String> origins = model.origins();
-            Workers.run(api, pool, () -> fetch(origins, true));
+            Workers.run(api, pool, () -> fetchManually(origins, List.of(), snap));
         });
         JButton clearMap = Ui.button("Clear chunk map", e -> {
             int ok = JOptionPane.showConfirmDialog(Ui.parent(api, tree), "Forget every chunk map and chunk state? "
-                    + "(Findings tables are cleared with their own Clear buttons.)", NAME, JOptionPane.OK_CANCEL_OPTION);
+                    + "(Findings tables are cleared with their own Clear buttons.)", TAB, JOptionPane.OK_CANCEL_OPTION);
             if (ok == JOptionPane.OK_OPTION) Workers.run(api, pool, () -> { model.clear(); clearModel(); });
         });
 
         String[] cols = {"#", "Type", "Finding", "Diff", "Chunk", "Chunk map", "Context"};
         Class<?>[] types = {Integer.class, String.class, String.class, String.class, String.class, String.class, String.class};
-        findings = new ResultsTable(api, cols, types);
-        findings.persistIn("findings");
-        findings.setReportTitle("ChunkHunter — findings in JavaScript chunks the browser never loaded");
-        findings.setColumnWidths(40, 130, 320, 130, 360, 200, 360);
-        diff = new ResultsTable(api, cols, types);
-        diff.persistIn("diff");
-        diff.setReportTitle("ChunkHunter — attack surface that exists only in unloaded chunks");
-        diff.setColumnWidths(40, 130, 320, 130, 360, 200, 360);
+        ResultsTable f = new ResultsTable(api, cols, types);
+        f.persistIn("findings");
+        f.setReportTitle("ChunkHunter — findings in JavaScript chunks the browser never loaded");
+        f.setColumnWidths(40, 130, 320, 130, 360, 200, 360);
+        ResultsTable d = new ResultsTable(api, cols, types);
+        d.persistIn("diff");
+        d.setReportTitle("ChunkHunter — attack surface that exists only in unloaded chunks");
+        d.setColumnWidths(40, 130, 320, 130, 360, 200, 360);
+        findings = f;
+        diff = d;
 
-        treeModel = new DefaultTreeModel(new DefaultMutableTreeNode(NAME));
-        tree = new JTree(treeModel);
-        tree.setRootVisible(false);
-        tree.setShowsRootHandles(true);
-        tree.setCellRenderer(new DefaultTreeCellRenderer() {
+        DefaultTreeModel tm = new DefaultTreeModel(new DefaultMutableTreeNode(TAB));
+        JTree t = new JTree(tm);
+        t.setRootVisible(false);
+        t.setShowsRootHandles(true);
+        t.setCellRenderer(new DefaultTreeCellRenderer() {
+            private static final long serialVersionUID = 1L;
+
             @Override
             public Component getTreeCellRendererComponent(JTree t, Object v, boolean sel, boolean exp, boolean leaf, int row, boolean focus) {
                 putClientProperty("html.disable", Boolean.TRUE); // node text comes from HTTP traffic
                 return super.getTreeCellRendererComponent(t, v, sel, exp, leaf, row, focus);
             }
         });
+        treeModel = tm;
+        tree = t;
 
         JTabbedPane tabs = new JTabbedPane();
-        tabs.addTab("Chunk map", new JScrollPane(tree));
-        tabs.addTab("Only in unloaded chunks", diff);
-        tabs.addTab("All findings", findings);
+        tabs.addTab("Chunk map", new JScrollPane(t));
+        tabs.addTab("Only in unloaded chunks", d);
+        tabs.addTab("All findings", f);
 
         JPanel top = new JPanel(new BorderLayout());
         top.add(Ui.header("ChunkHunter — JavaScript chunks the browser never loaded",
-                "Reads the bundler's chunk map (webpack, Vite, Next.js, Angular) from proxied traffic, marks each chunk "
-                        + "<b>loaded</b> or <b>unloaded</b>, fetches the unloaded ones on request (same origin, in scope) and "
-                        + "extracts routes, API endpoints, role/permission/flag checks, source maps and masked secrets. "
-                        + "<b>Only in unloaded chunks</b> = attack surface absent from every script the browser loaded."), BorderLayout.NORTH);
+                "Reads the bundler's chunk map (webpack, Vite, Next.js, Angular) from captured traffic, marks each chunk "
+                        + "<b>loaded</b> or <b>unloaded</b>, fetches the unloaded ones on request or during an active scan "
+                        + "(same origin, in scope) and extracts routes, API endpoints, role/permission/flag checks, source maps "
+                        + "and masked secrets. <b>Only in unloaded chunks</b> = attack surface absent from every script the "
+                        + "browser loaded."), BorderLayout.NORTH);
         top.add(Ui.stack(
-                Ui.row(scopeOnly, autoFetch, probeManifests, reportIssues),
+                Ui.row(scopeOnly, probeManifests, reportIssues),
                 Ui.row(new JLabel("Max requests per run:"), maxChunks, new JLabel("Delay between requests (ms):"), delayMs,
                         save, fetchAll, clearMap),
                 Ui.row(stats),
@@ -193,20 +268,25 @@ public class ChunkHunterExtension implements BurpExtension {
     }
 
     private void saveSettings() {
-        Ui.savePrefBool(api, "ch.scope", scopeOnly.isSelected());
-        Ui.savePrefBool(api, "ch.auto", autoFetch.isSelected());
-        Ui.savePrefBool(api, "ch.probe", probeManifests.isSelected());
-        Ui.savePrefBool(api, "ch.issues", reportIssues.isSelected());
-        Ui.savePref(api, "ch.max", String.valueOf(maxChunks.getValue()));
-        Ui.savePref(api, "ch.delay", String.valueOf(delayMs.getValue()));
+        Settings s = settings();
+        current = s;
+        Ui.savePrefBool(api, "ch.scope", s.scopeOnly());
+        Ui.savePrefBool(api, "ch.probe", s.probeManifests());
+        Ui.savePrefBool(api, "ch.issues", s.reportIssues());
+        Ui.savePref(api, "ch.max", String.valueOf(s.maxChunks()));
+        Ui.savePref(api, "ch.delay", String.valueOf(s.delayMs()));
     }
 
     private static int parseInt(String s, int def) {
-        try { return Integer.parseInt(s.trim()); } catch (RuntimeException e) { return def; }
+        try { return Integer.parseInt(s.trim()); } catch (NumberFormatException | NullPointerException e) { return def; }
     }
 
+    private static int clamp(int v, int min, int max) { return Math.max(min, Math.min(max, v)); }
+
     private void restoreReported() {
-        for (ResultsTable.Row r : findings.rows()) {
+        ResultsTable f = findings;
+        if (f == null) return;
+        for (ResultsTable.Row r : f.rows()) {
             String origin = ChunkMaps.origin(String.valueOf(r.value(4)));
             if (origin != null) reported.add(origin + "|" + r.value(1) + "|" + r.value(2));
         }
@@ -215,17 +295,20 @@ public class ChunkHunterExtension implements BurpExtension {
     /** Rebuild the tree and the counters (runs on the EDT, after rows queued by workers). */
     private void refreshUi() {
         Ui.later(() -> {
-            if (!ready) return;
+            ResultsTable f = findings, d = diff;
+            DefaultTreeModel tm = treeModel;
+            JTree t = tree;
+            if (!ready || f == null || d == null || tm == null || t == null) return;
             int[] c = model.counts();
-            int rows = findings.rowCount();
             stats.setText("Chunk maps: " + c[0] + "  |  Chunks: " + c[1] + "  |  Never loaded, not fetched: " + c[2]
-                    + "  |  Fetched: " + c[3] + "  |  Findings: " + rows + " (only in unloaded chunks: " + diff.rowCount() + ")");
+                    + "  |  Fetched: " + c[3] + "  |  Fetch failures: " + c[4] + "  |  Findings: " + f.rowCount()
+                    + " (only in unloaded chunks: " + d.rowCount() + ")");
             Map<String, List<String>> byChunk = new LinkedHashMap<>();
-            for (ResultsTable.Row r : findings.rows()) {
+            for (ResultsTable.Row r : f.rows()) {
                 byChunk.computeIfAbsent(ChunkMaps.normalize(String.valueOf(r.value(4))), k -> new ArrayList<>())
                         .add(r.value(1) + ": " + r.value(2) + ("only in unloaded".equals(r.value(3)) ? "   [only in unloaded]" : ""));
             }
-            DefaultMutableTreeNode root = new DefaultMutableTreeNode(NAME);
+            DefaultMutableTreeNode root = new DefaultMutableTreeNode(TAB);
             for (Model.Manifest m : model.manifests(null)) {
                 List<Model.Chunk> cs = model.chunksOf(m);
                 long never = cs.stream().filter(x -> x.status.wasUnloaded()).count();
@@ -236,21 +319,21 @@ public class ChunkHunterExtension implements BurpExtension {
                     DefaultMutableTreeNode cn = new DefaultMutableTreeNode(ch.status.label.toUpperCase(Locale.ROOT)
                             + (ch.code > 0 ? " (" + ch.code + ")" : "") + "  ·  " + ch.name + "  ·  " + ch.url
                             + (ch.route != null ? "  ·  route " + ch.route : ""));
-                    for (String f : byChunk.getOrDefault(ch.key, List.of())) cn.add(new DefaultMutableTreeNode(f));
+                    for (String s : byChunk.getOrDefault(ch.key, List.of())) cn.add(new DefaultMutableTreeNode(s));
                     mn.add(cn);
                 }
                 root.add(mn);
             }
-            treeModel.setRoot(root);
-            for (int i = 0; i < tree.getRowCount() && i < 200; i++) {
-                Object last = tree.getPathForRow(i).getLastPathComponent();
-                if (last instanceof DefaultMutableTreeNode n && n.getParent() == root) tree.expandRow(i);
+            tm.setRoot(root);
+            for (int i = 0; i < t.getRowCount() && i < 200; i++) {
+                Object last = t.getPathForRow(i).getLastPathComponent();
+                if (last instanceof DefaultMutableTreeNode n && n.getParent() == root) t.expandRow(i);
             }
         });
     }
 
     private void note(String s) {
-        api.logging().logToOutput(NAME + ": " + s);
+        api.logging().logToOutput(TAB + ": " + s);
         Ui.later(() -> { if (notice != null) notice.setText(s); });
     }
 
@@ -258,7 +341,7 @@ public class ChunkHunterExtension implements BurpExtension {
         try {
             api.persistence().extensionData().setString(MODEL_KEY, model.encode());
         } catch (Throwable t) {
-            api.logging().logToError(NAME + ": could not save the chunk map: " + t);
+            api.logging().logToError(TAB + ": could not save the chunk map: " + t, t);
         }
     }
 
@@ -274,14 +357,10 @@ public class ChunkHunterExtension implements BurpExtension {
         return model.report();
     }
 
-    // ------------------------------------------------------------------ passive: reading chunk maps
-
-    private boolean selected(JCheckBox b, boolean def) {
-        return b == null ? def : b.isSelected();
-    }
+    // ------------------------------------------------------------------ reading captured responses (no requests)
 
     static boolean interesting(HttpRequest req, HttpResponse resp) {
-        if (resp == null) return false;
+        if (req == null || resp == null) return false;
         int sc = resp.statusCode();
         int len = resp.body().length();
         if (sc < 200 || sc >= 300 || len == 0 || len > MAX_BODY) return false;
@@ -295,259 +374,343 @@ public class ChunkHunterExtension implements BurpExtension {
         return known.computeIfAbsent(origin, k -> ConcurrentHashMap.newKeySet());
     }
 
-    private void rememberTemplate(HttpRequest req) {
-        String origin = ChunkMaps.origin(req.url());
-        if (origin == null) return;
-        templates.put(origin, new String[]{req.headerValue("User-Agent"), req.headerValue("Cookie")});
+    private boolean inScope(String url) {
+        try {
+            return api.scope().isInScope(url);
+        } catch (Throwable t) {
+            api.logging().logToError(TAB + ": scope check failed for " + url + " (treated as out of scope): " + t);
+            return false;
+        }
     }
 
     /**
-     * Reads a response the browser loaded: records the chunk maps it contains, the build manifests it points to, and
-     * the routes/endpoints it already exposes (the "loaded" side of the diff). Sends no request.
+     * Reads one captured response: records the chunk maps it contains, the build manifests it points to, and the
+     * routes/endpoints it already exposes (the "loaded" side of the diff). Sends no request. The body is only read
+     * here, transiently; nothing of it is kept but the short strings above.
      */
-    void analyse(HttpRequestResponse rr, boolean allowAuto) {
-        if (rr == null || rr.response() == null) return;
+    void read(HttpRequestResponse rr) {
+        if (rr == null || rr.request() == null || rr.response() == null) return;
         String url = rr.request().url();
         String origin = ChunkMaps.origin(url);
         if (origin == null) return;
-        model.markSeen(url);
-        rememberTemplate(rr.request());
         String body = rr.response().bodyToString();
-        Set<String> k = known(origin);
-        if (k.size() < MAX_KNOWN) k.addAll(Extract.surface(url, body));
-        for (String p : ChunkMaps.htmlProbes(url, body)) model.addProbe(origin, p);
-        List<ChunkMaps.ChunkMap> maps = ChunkMaps.find(url, body);
-        int fresh = 0;
-        for (ChunkMaps.ChunkMap m : maps) {
-            fresh += model.merge(m, origin);
-            note("found a " + m.kind().label + " in " + Text.truncate(url, 150) + " listing " + m.entries().size() + " chunk(s)");
+        Model.Chunk self = model.chunk(ChunkMaps.normalize(url));
+        // A chunk the browser never loaded is the "unloaded" side of the diff: its contents must not count as loaded code.
+        if (self == null || !self.status.wasUnloaded()) {
+            Set<String> k = known(origin);
+            for (String v : Extract.surface(url, body)) {
+                if (k.size() >= MAX_KNOWN) break;
+                k.add(v);
+            }
         }
-        if (maps.isEmpty()) return;
-        saveModel();
-        refreshUi();
-        if (fresh > 0 && allowAuto && selected(autoFetch, false)) Workers.run(api, pool, () -> fetch(Set.of(origin), false));
+        for (String p : ChunkMaps.htmlProbes(url, body)) model.addProbe(origin, p);
+        boolean changed = false;
+        for (ChunkMaps.ChunkMap m : ChunkMaps.find(url, body)) {
+            boolean isNew = !model.hasManifest(m.kind(), m.source());
+            int fresh = model.merge(m, origin);
+            if (isNew || fresh > 0) {
+                changed = true;
+                note("found a " + m.kind().label + " in " + Text.truncate(url, 150) + " listing " + m.entries().size() + " chunk(s)");
+            }
+        }
+        if (changed) {
+            saveModel();
+            refreshUi();
+        }
     }
 
-    // ------------------------------------------------------------------ active: fetching unloaded chunks
+    /**
+     * Explicit fetch only: reads the origin's entries in Burp's site map. Responses answered there count as loaded
+     * (e.g. browsed before the extension was loaded) and chunk maps in them are recorded, so discovery also works
+     * without the passive scanner (Burp Community). Bounded to {@link #MAX_SITEMAP_READ} script/HTML/JSON entries.
+     */
+    private void readSiteMap(String origin) {
+        try {
+            int n = 0;
+            for (HttpRequestResponse rr : api.siteMap().requestResponses(x -> x.url() != null && x.url().startsWith(origin + "/"))) {
+                if (rr.request() == null || rr.response() == null) continue;
+                int sc = rr.response().statusCode();
+                if ((sc >= 200 && sc < 300) || sc == 304) model.markSeen(rr.request().url());
+                if (n < MAX_SITEMAP_READ && interesting(rr.request(), rr.response())) {
+                    read(rr);
+                    n++;
+                }
+            }
+        } catch (Throwable t) {
+            api.logging().logToError(TAB + ": site map lookup failed for " + origin + ": " + t, t);
+        }
+    }
 
-    /** Evidence and new attack surface collected for one chunk map during one fetch run. */
-    private static final class Run {
+    // ------------------------------------------------------------------ engine: fetching and mining unloaded chunks
+
+    /** Evidence and new attack surface collected for one chunk map during one run. Discarded when the run ends. */
+    private static final class Batch {
         final List<HttpRequestResponse> evidence = new ArrayList<>();
         final List<String> items = new ArrayList<>();
         final Set<String> chunks = new LinkedHashSet<>();
         int routes, apis, others;
     }
 
-    private void pause() {
-        int d = delayMs == null ? 0 : (Integer) delayMs.getValue();
-        if (d > 0) Workers.sleep(d);
-    }
-
-    private boolean inScope(String url) {
-        if (!selected(scopeOnly, true)) return true;
-        try {
-            return api.scope().isInScope(url);
-        } catch (Throwable t) {
-            return false;
-        }
-    }
-
-    private HttpRequestResponse get(String origin, String url, String referer) {
-        if (!origin.equals(ChunkMaps.origin(url))) return null; // defence in depth: never leave the origin
-        HttpRequest r = HttpRequest.httpRequestFromUrl(url);
-        String[] t = templates.get(origin);
-        if (t != null && t[0] != null) r = Net.setHeader(r, "User-Agent", t[0]);
-        if (t != null && t[1] != null) r = Net.setHeader(r, "Cookie", t[1]);
-        r = Net.setHeader(r, "Accept", "*/*");
-        if (referer != null && origin.equals(ChunkMaps.origin(referer))) r = Net.setHeader(r, "Referer", referer);
-        return Net.send(api, r);
-    }
-
-    /** Chunks served for an origin and already in Burp's site map count as loaded (e.g. browsed before loading the extension). */
-    private void refreshFromSiteMap(String origin) {
-        try {
-            for (HttpRequestResponse rr : api.siteMap().requestResponses(n -> n.url() != null && n.url().startsWith(origin + "/"))) {
-                if (rr.response() == null) continue;
-                int sc = rr.response().statusCode();
-                if ((sc >= 200 && sc < 300) || sc == 304) model.markSeen(rr.request().url());
-            }
-        } catch (Throwable t) {
-            api.logging().logToError(NAME + ": site map lookup failed: " + t);
-        }
-    }
-
     /**
-     * Fetches the unloaded chunks of the given origins: same origin as the chunk map only, in scope, at most
-     * "Max requests per run" requests, with the configured delay. Fetched chunks are added to the site map.
+     * One run of the engine, shared by the context-menu action, the "fetch all" button, the active scan check (which
+     * passes the scanner's {@link Http}) and the passive scan check (no {@link Http}: it only mines a captured chunk).
+     * Holds the settings snapshot and collects the issues it finds; the caller returns them to the scanner or adds
+     * them to the site map.
      */
-    void fetch(Set<String> origins, boolean explicit) {
-        try {
-            int budget = maxChunks == null ? 100 : (Integer) maxChunks.getValue();
-            for (String origin : origins) {
-                if (origin == null) continue;
-                if (explicit && selected(probeManifests, true)) {
-                    for (String p : model.takeProbes(origin)) {
-                        if (budget <= 0 || !inScope(p)) continue;
-                        HttpRequestResponse rr = get(origin, p, null);
-                        budget--;
-                        pause();
-                        int sc = Net.status(rr);
-                        if (sc >= 200 && sc < 300 && !ChunkMaps.find(p, Net.body(rr)).isEmpty()) {
-                            api.siteMap().add(rr);
-                            analyseFetchedManifest(rr, origin);
+    private final class Run {
+        final Settings s;
+        final Http http;
+        final boolean explicit;
+        final Map<String, String[]> headers;
+        final List<AuditIssue> issues = new ArrayList<>();
+        final Map<String, Batch> batches = new LinkedHashMap<>();
+        int budget;
+
+        Run(Settings s, Http http, boolean explicit, Map<String, String[]> headers) {
+            this.s = s;
+            this.http = http;
+            this.explicit = explicit;
+            this.headers = headers;
+            this.budget = s.maxChunks();
+        }
+
+        private void pause() {
+            if (s.delayMs() > 0) Workers.sleep(s.delayMs());
+        }
+
+        private boolean allowed(String url) {
+            return !s.scopeOnly() || inScope(url);
+        }
+
+        private HttpRequestResponse get(String origin, String url, String referer) {
+            if (!origin.equals(ChunkMaps.origin(url))) return null; // defence in depth: never leave the origin
+            HttpRequest r = HttpRequest.httpRequestFromUrl(url);
+            String[] t = headers.getOrDefault(origin, templates.get(origin));
+            if (t != null && t[0] != null) r = Net.setHeader(r, "User-Agent", t[0]);
+            if (t != null && t[1] != null) r = Net.setHeader(r, "Cookie", t[1]);
+            r = Net.setHeader(r, "Accept", "*/*");
+            if (referer != null && origin.equals(ChunkMaps.origin(referer))) r = Net.setHeader(r, "Referer", referer);
+            return http == null ? Net.send(api, r) : Net.send(http, r);
+        }
+
+        private void addToSiteMap(HttpRequestResponse rr) {
+            try {
+                api.siteMap().add(rr);
+            } catch (Throwable t) {
+                api.logging().logToError(TAB + ": could not add " + rr.request().url() + " to the site map: " + t);
+            }
+        }
+
+        /**
+         * Fetches the unloaded chunks of the given origins: same origin as the chunk map only, in scope, at most
+         * "Max requests per run" requests, with the configured delay.
+         */
+        void fetch(Set<String> origins) {
+            try {
+                for (String origin : origins) {
+                    if (origin == null || Thread.currentThread().isInterrupted()) continue;
+                    if (explicit) readSiteMap(origin);
+                    if (s.probeManifests()) probe(origin);
+                    if (model.manifests(origin).isEmpty()) {
+                        if (explicit) note("no chunk map found for " + origin + " — nothing to fetch (browse the application "
+                                + "through Burp, or select its HTML/JavaScript and use \"find chunk maps\").");
+                        continue;
+                    }
+                    int fetched = 0, skipped = 0, failed = 0;
+                    while (budget > 0) {
+                        boolean progressed = false;
+                        for (Model.Chunk c : model.unloaded(origin)) {
+                            if (budget <= 0 || Thread.currentThread().isInterrupted()) break;
+                            if (!allowed(c.url)) { model.setStatus(c, Model.Status.OUT_OF_SCOPE, 0); skipped++; continue; }
+                            if (!model.claim(c)) continue;
+                            progressed = true;
+                            Model.Manifest m = model.manifestOf(c);
+                            HttpRequestResponse rr = get(origin, c.url, m == null ? null : m.source);
+                            budget--;
+                            int sc = Net.status(rr);
+                            boolean ok = sc >= 200 && sc < 300 && Net.length(rr) > 0;
+                            model.setStatus(c, ok ? Model.Status.FETCHED : Model.Status.FAILED, Math.max(sc, 0));
+                            if (Net.ok(rr)) addToSiteMap(rr);
+                            if (ok) { fetched++; process(origin, c, m, rr); }
+                            else {
+                                failed++;
+                                api.logging().logToError(TAB + ": fetching the unloaded chunk " + c.url + " failed ("
+                                        + (sc < 0 ? "no response" : "status " + sc) + ").");
+                            }
+                            pause();
                         }
+                        if (!progressed) break;
+                    }
+                    if (budget <= 0 && !model.unloaded(origin).isEmpty())
+                        note("request budget reached for " + origin + " — raise \"Max requests per run\" and run again for the rest.");
+                    int news = batches.values().stream().mapToInt(b -> b.items.size()).sum();
+                    finishBatches();
+                    if (explicit || fetched > 0 || failed > 0 || skipped > 0) {
+                        note(origin + ": fetched " + fetched + " unloaded chunk(s)" + (failed > 0 ? ", " + failed + " failed" : "")
+                                + (skipped > 0 ? ", " + skipped + " out of scope" : "")
+                                + "; " + news + " route(s)/endpoint(s)/check(s) exist only in unloaded chunks.");
                     }
                 }
-                if (model.manifests(origin).isEmpty()) {
-                    note("no chunk map found for " + origin + " — nothing to fetch (browse the application through Burp, "
-                            + "or select its HTML/JavaScript and use \"find chunk maps\").");
+            } catch (Throwable t) {
+                api.logging().logToError(TAB + ": fetch failed: " + t, t);
+            } finally {
+                saveModel();
+                refreshUi();
+            }
+        }
+
+        /** Requests the same-origin build manifests the application points to (each at most once per project). */
+        private void probe(String origin) {
+            for (String p : model.takeProbes(origin)) {
+                if (budget <= 0) {
+                    note("request budget reached before probing " + Text.truncate(p, 150) + " — it stays unprobed.");
                     continue;
                 }
-                if (explicit) refreshFromSiteMap(origin);
-                Map<String, Run> runs = new LinkedHashMap<>();
-                int fetched = 0, skipped = 0;
-                while (budget > 0) {
-                    List<Model.Chunk> todo = model.unloaded(origin);
-                    boolean progressed = false;
-                    for (Model.Chunk c : todo) {
-                        if (budget <= 0 || Thread.currentThread().isInterrupted()) break;
-                        if (!inScope(c.url)) { model.setStatus(c, Model.Status.OUT_OF_SCOPE, 0); skipped++; continue; }
-                        if (!model.claim(c)) continue;
-                        progressed = true;
-                        Model.Manifest m = model.manifestOf(c);
-                        HttpRequestResponse rr = get(origin, c.url, m == null ? null : m.source);
-                        budget--;
-                        int sc = Net.status(rr);
-                        boolean ok = sc >= 200 && sc < 300 && Net.length(rr) > 0;
-                        model.setStatus(c, ok ? Model.Status.FETCHED : Model.Status.FAILED, Math.max(sc, 0));
-                        if (Net.ok(rr)) api.siteMap().add(rr);
-                        if (ok) { fetched++; process(origin, c, m, rr, runs); }
-                        pause();
-                    }
-                    if (!progressed) break;
+                if (!allowed(p)) continue;
+                HttpRequestResponse rr = get(origin, p, null);
+                budget--;
+                pause();
+                int sc = Net.status(rr);
+                if (sc < 200 || sc >= 300) continue;
+                List<ChunkMaps.ChunkMap> maps = ChunkMaps.find(p, Net.body(rr));
+                if (maps.isEmpty()) continue;
+                addToSiteMap(rr);
+                for (ChunkMaps.ChunkMap m : maps) {
+                    model.merge(m, origin);
+                    note("probed " + Text.truncate(p, 150) + ": " + m.kind().label + " listing " + m.entries().size() + " chunk(s)");
                 }
-                if (budget <= 0 && !model.unloaded(origin).isEmpty())
-                    note("request budget reached for " + origin + " — raise \"Max requests per run\" and run again for the rest.");
-                for (Map.Entry<String, Run> e : runs.entrySet()) report(e.getKey(), e.getValue());
-                int news = runs.values().stream().mapToInt(r -> r.items.size()).sum();
-                note(origin + ": fetched " + fetched + " unloaded chunk(s)" + (skipped > 0 ? ", " + skipped + " out of scope" : "")
-                        + "; " + news + " route(s)/endpoint(s)/check(s) exist only in unloaded chunks.");
             }
-        } catch (Throwable t) {
-            api.logging().logToError(NAME + ": fetch failed: " + t, t);
-        } finally {
+        }
+
+        /** Mines a chunk the browser never loaded that another Burp tool captured (passive scan check: no request). */
+        void mineCaptured(String origin, Model.Chunk c, HttpRequestResponse rr) {
+            process(origin, c, model.manifestOf(c), rr);
+            finishBatches();
+            note("mined the captured, never-loaded chunk " + Text.truncate(c.url, 150));
             saveModel();
             refreshUi();
         }
-    }
 
-    private void analyseFetchedManifest(HttpRequestResponse rr, String origin) {
-        String url = rr.request().url();
-        for (ChunkMaps.ChunkMap m : ChunkMaps.find(url, Net.body(rr))) {
-            model.merge(m, origin);
-            note("probed " + Text.truncate(url, 150) + ": " + m.kind().label + " listing " + m.entries().size() + " chunk(s)");
-        }
-    }
-
-    /** Extracts findings from one fetched chunk and records chunk maps nested in it. */
-    private void process(String origin, Model.Chunk c, Model.Manifest m, HttpRequestResponse rr, Map<String, Run> runs) {
-        String body = Net.body(rr);
-        String mapLabel = m == null ? "" : m.kind.label;
-        Run run = m == null ? new Run() : runs.computeIfAbsent(m.id, k -> new Run());
-        if (run.evidence.size() < 10) run.evidence.add(rr);
-        run.chunks.add(c.url);
-        List<Extract.Finding> fs = new ArrayList<>();
-        if (c.route != null) fs.add(new Extract.Finding(Extract.Type.ROUTE, c.route, "page route served by this chunk (" + mapLabel + ")", null, null));
-        fs.addAll(Extract.extract(c.url, body));
-        Set<String> loaded = known(origin);
-        for (Extract.Finding f : fs) {
-            if (!reported.add(origin + "|" + f.type().label + "|" + f.value())) continue;
-            boolean onlyHere = f.type() == Extract.Type.SECRET || !loaded.contains(f.value());
-            Color color = null;
-            if (f.type() == Extract.Type.SECRET && f.rule() != null) {
-                color = switch (f.rule().severity()) {
-                    case HIGH -> ResultsTable.RED;
-                    case MEDIUM -> ResultsTable.ORANGE;
-                    case LOW -> ResultsTable.YELLOW;
-                    default -> null;
-                };
-            } else if (onlyHere && (f.type() == Extract.Type.ROUTE || f.type() == Extract.Type.API || f.type() == Extract.Type.ACCESS)) {
-                color = ResultsTable.YELLOW;
-            }
-            HttpRequestResponse ev = Issues.markResponse(rr, f.raw() != null ? f.raw() : f.value());
-            Object[] row = {counter.incrementAndGet(), f.type().label, f.value(), onlyHere ? "only in unloaded" : "also in loaded code",
-                    c.url, mapLabel, f.context()};
-            findings.add(row, color, "Unloaded chunk", ev);
-            if (onlyHere) {
-                newCount.incrementAndGet();
-                diff.add(row.clone(), color, "Unloaded chunk", ev);
-            }
-            if (onlyHere && f.type() != Extract.Type.SECRET && f.type() != Extract.Type.SOURCE_MAP) {
-                if (run.items.size() < 80) run.items.add(Text.html(f.type().label) + ": " + Issues.code(f.value()) + " — in " + Issues.code(c.url));
-                else run.items.add("");
-                switch (f.type()) {
-                    case ROUTE -> run.routes++;
-                    case API -> run.apis++;
-                    default -> run.others++;
+        /** Extracts findings from one chunk and records chunk maps nested in it. */
+        private void process(String origin, Model.Chunk c, Model.Manifest m, HttpRequestResponse rr) {
+            String body = Net.body(rr);
+            String mapLabel = m == null ? "" : m.kind.label;
+            Batch batch = m == null ? new Batch() : batches.computeIfAbsent(m.id, k -> new Batch());
+            if (batch.evidence.size() < 10) batch.evidence.add(rr);
+            batch.chunks.add(c.url);
+            List<Extract.Finding> fs = new ArrayList<>();
+            if (c.route != null) fs.add(new Extract.Finding(Extract.Type.ROUTE, c.route, "page route served by this chunk (" + mapLabel + ")", null, null));
+            fs.addAll(Extract.extract(c.url, body));
+            Set<String> loaded = known(origin);
+            ResultsTable all = findings, only = diff;
+            for (Extract.Finding f : fs) {
+                if (!reported.add(origin + "|" + f.type().label + "|" + f.value())) continue;
+                boolean onlyHere = f.type() == Extract.Type.SECRET || !loaded.contains(f.value());
+                Color color = null;
+                if (f.type() == Extract.Type.SECRET && f.rule() != null) {
+                    color = switch (f.rule().severity()) {
+                        case HIGH -> ResultsTable.RED;
+                        case MEDIUM -> ResultsTable.ORANGE;
+                        case LOW -> ResultsTable.YELLOW;
+                        default -> null;
+                    };
+                } else if (onlyHere && (f.type() == Extract.Type.ROUTE || f.type() == Extract.Type.API || f.type() == Extract.Type.ACCESS)) {
+                    color = ResultsTable.YELLOW;
                 }
+                HttpRequestResponse ev = Issues.markResponse(rr, f.raw() != null ? f.raw() : f.value());
+                Object[] row = {counter.incrementAndGet(), f.type().label, f.value(), onlyHere ? "only in unloaded" : "also in loaded code",
+                        c.url, mapLabel, f.context()};
+                // ResultsTable copies the evidence to a temp file; no HTTP message stays in memory for the session.
+                if (all != null) all.add(row, color, "Unloaded chunk", ev);
+                if (onlyHere && only != null) only.add(row.clone(), color, "Unloaded chunk", ev);
+                if (onlyHere && f.type() != Extract.Type.SECRET && f.type() != Extract.Type.SOURCE_MAP) {
+                    if (batch.items.size() < 80) batch.items.add(Text.html(f.type().label) + ": " + Issues.code(f.value()) + " — in " + Issues.code(c.url));
+                    else batch.items.add("");
+                    switch (f.type()) {
+                        case ROUTE -> batch.routes++;
+                        case API -> batch.apis++;
+                        default -> batch.others++;
+                    }
+                }
+                if (f.type() == Extract.Type.SECRET && f.rule() != null) secretIssue(c, m, rr, f);
             }
-            if (f.type() == Extract.Type.SECRET && f.rule() != null) secretIssue(c, m, rr, f);
+            for (ChunkMaps.ChunkMap nested : ChunkMaps.find(c.url, body)) model.merge(nested, origin);
         }
-        for (ChunkMaps.ChunkMap nested : ChunkMaps.find(c.url, body)) model.merge(nested, origin);
-    }
 
-    // ------------------------------------------------------------------ issues
+        private void finishBatches() {
+            for (Map.Entry<String, Batch> e : batches.entrySet()) surfaceIssue(e.getKey(), e.getValue());
+            batches.clear();
+        }
 
-    private void report(String manifestId, Run run) {
-        if (run.items.isEmpty() || !selected(reportIssues, true)) return;
-        Model.Manifest m = null;
-        for (Model.Manifest x : model.manifests(null)) if (x.id.equals(manifestId)) m = x;
-        if (m == null) return;
-        int n = run.items.size();
-        List<String> shown = new ArrayList<>();
-        for (String s : run.items) if (!s.isEmpty()) shown.add(s);
-        String detail = "The " + Text.html(m.kind.label) + " in " + Issues.code(m.source) + " lists JavaScript chunks the browser "
-                + "never loaded. ChunkHunter fetched " + run.chunks.size() + " of them (same origin). They reveal <b>" + n
-                + " route(s), endpoint(s) and access check(s)</b> (" + run.routes + " client route(s), " + run.apis
-                + " API endpoint(s), " + run.others + " other) that appear in <b>no</b> script the browser loaded:"
-                + Issues.ul(shown) + (n > shown.size() ? "<p>… and " + (n - shown.size()) + " more (see the ChunkHunter tab).</p>" : "")
-                + "<p>Test each of them for broken access control with the current, lower-privileged session.</p>";
-        try {
-            api.siteMap().add(Issues.issue("Unloaded application chunks reveal " + n + " routes/endpoints", detail, FIX, BG,
+        private void surfaceIssue(String manifestId, Batch b) {
+            if (b.items.isEmpty() || !s.reportIssues()) return;
+            Model.Manifest m = null;
+            for (Model.Manifest x : model.manifests(null)) if (x.id.equals(manifestId)) m = x;
+            if (m == null) return;
+            int n = b.items.size();
+            List<String> shown = new ArrayList<>();
+            for (String it : b.items) if (!it.isEmpty()) shown.add(it);
+            String detail = "The " + Text.html(m.kind.label) + " in " + Issues.code(m.source) + " lists JavaScript chunks the browser "
+                    + "never loaded. ChunkHunter read " + b.chunks.size() + " of them (same origin). They reveal <b>" + n
+                    + " route(s), endpoint(s) and access check(s)</b> (" + b.routes + " client route(s), " + b.apis
+                    + " API endpoint(s), " + b.others + " other) that appear in <b>no</b> script the browser loaded:"
+                    + Issues.ul(shown) + (n > shown.size() ? "<p>… and " + (n - shown.size()) + " more (see the ChunkHunter tab).</p>" : "")
+                    + "<p>Test each of them for broken access control with the current, lower-privileged session.</p>";
+            issues.add(Issues.issue("Unloaded application chunks reveal " + n + " routes/endpoints", detail, FIX, BG,
                     m.source, AuditIssueSeverity.INFORMATION, AuditIssueConfidence.CERTAIN,
-                    run.evidence.toArray(new HttpRequestResponse[0])));
-        } catch (Throwable t) {
-            // Community edition: issues are unavailable; the tables still show the result.
+                    b.evidence.toArray(new HttpRequestResponse[0])));
         }
-    }
 
-    private void secretIssue(Model.Chunk c, Model.Manifest m, HttpRequestResponse rr, Extract.Finding f) {
-        if (!selected(reportIssues, true)) return;
-        AuditIssueSeverity sev = switch (f.rule().severity()) {
-            case HIGH -> AuditIssueSeverity.HIGH;
-            case MEDIUM -> AuditIssueSeverity.MEDIUM;
-            case LOW -> AuditIssueSeverity.LOW;
-            default -> null;
-        };
-        if (sev == null) return; // informational rules (JWTs, internal IPs) stay in the table only
-        AuditIssueConfidence conf = f.rule().severity() == Secrets.Sev.LOW ? AuditIssueConfidence.TENTATIVE : AuditIssueConfidence.FIRM;
-        String detail = "The JavaScript chunk " + Issues.code(c.url) + " — listed in the " + Text.html(m == null ? "chunk map" : m.kind.label)
-                + " but never loaded by the browser — contains a value matching <b>" + Text.html(f.rule().name()) + "</b>: "
-                + Issues.code(f.value()) + " (masked).<br><br>Context: " + Issues.code(f.context())
-                + "<br><br>Verify that the value is real and still valid before reporting.";
-        try {
-            api.siteMap().add(Issues.issue(f.rule().name() + " in unloaded JavaScript chunk (ChunkHunter)", detail,
+        private void secretIssue(Model.Chunk c, Model.Manifest m, HttpRequestResponse rr, Extract.Finding f) {
+            if (!s.reportIssues()) return;
+            AuditIssueSeverity sev = switch (f.rule().severity()) {
+                case HIGH -> AuditIssueSeverity.HIGH;
+                case MEDIUM -> AuditIssueSeverity.MEDIUM;
+                case LOW -> AuditIssueSeverity.LOW;
+                default -> null;
+            };
+            if (sev == null) return; // informational rules (JWTs, internal IPs) stay in the table only
+            AuditIssueConfidence conf = f.rule().severity() == Secrets.Sev.LOW ? AuditIssueConfidence.TENTATIVE : AuditIssueConfidence.FIRM;
+            String detail = "The JavaScript chunk " + Issues.code(c.url) + " — listed in the " + Text.html(m == null ? "chunk map" : m.kind.label)
+                    + " but never loaded by the browser — contains a value matching <b>" + Text.html(f.rule().name()) + "</b>: "
+                    + Issues.code(f.value()) + " (masked).<br><br>Context: " + Issues.code(f.context())
+                    + "<br><br>Verify that the value is real and still valid before reporting.";
+            issues.add(Issues.issue(f.rule().name() + " in unloaded JavaScript chunk (ChunkHunter)", detail,
                     "Remove the secret from client-side code, revoke and rotate it, and load it from a server-side secret store.",
                     "Credentials shipped in JavaScript can be harvested by anyone. Chunks the application never loads for a user are "
                             + "still downloadable, so a secret in an admin-only chunk is exposed to every user.",
                     rr, sev, conf, Issues.markResponse(rr, f.raw())));
-        } catch (Throwable t) {
-            // Community edition
         }
+    }
+
+    /** Context-menu action and "fetch all" button: runs on the worker pool with settings captured on the EDT. */
+    void fetchManually(Set<String> origins, List<HttpRequestResponse> selected, Settings s) {
+        Map<String, String[]> headers = new LinkedHashMap<>();
+        for (HttpRequestResponse rr : selected) {
+            read(rr);
+            String o = ChunkMaps.origin(rr.request().url());
+            if (o != null) headers.putIfAbsent(o, browserHeaders(rr.request()));
+        }
+        Run run = new Run(s, null, true, headers);
+        run.fetch(origins);
+        for (AuditIssue i : run.issues) {
+            try {
+                // A manual run is not a scanner task, so its issues are added to the site map.
+                api.siteMap().add(i);
+            } catch (Throwable t) {
+                api.logging().logToError(TAB + ": could not add the issue \"" + i.name() + "\" to the site map (issues need "
+                        + "Burp Suite Professional; the result is still in the ChunkHunter tab): " + t);
+            }
+        }
+    }
+
+    static String[] browserHeaders(HttpRequest req) {
+        return new String[]{req.headerValue("User-Agent"), req.headerValue("Cookie")};
     }
 
     // ------------------------------------------------------------------ Burp plumbing
 
+    /** Records which URLs the browser loaded through the Proxy, and its User-Agent/Cookie per origin. Nothing else. */
     private final class Recorder implements HttpHandler {
         @Override
         public RequestToBeSentAction handleHttpRequestToBeSent(HttpRequestToBeSent r) {
@@ -560,16 +723,81 @@ public class ChunkHunterExtension implements BurpExtension {
                 if (resp.toolSource().isFromTool(ToolType.PROXY)) {
                     HttpRequest req = resp.initiatingRequest();
                     int sc = resp.statusCode();
-                    if ((sc >= 200 && sc < 300) || sc == 304) model.markSeen(req.url());
-                    if (ready && interesting(req, resp) && (!selected(scopeOnly, true) || req.isInScope())) {
-                        HttpRequestResponse rr = HttpRequestResponse.httpRequestResponse(req, resp);
-                        Workers.run(api, pool, () -> analyse(rr, true));
+                    if ((sc >= 200 && sc < 300) || sc == 304) {
+                        model.markSeen(req.url());
+                        String origin = ChunkMaps.origin(req.url());
+                        if (origin != null && (!current.scopeOnly() || req.isInScope())) templates.put(origin, browserHeaders(req));
                     }
                 }
             } catch (Throwable t) {
-                api.logging().logToError(NAME + ": proxy handler: " + t, t);
+                api.logging().logToError(TAB + ": proxy handler: " + t, t);
             }
             return ResponseReceivedAction.continueWith(resp);
+        }
+    }
+
+    /**
+     * Passive scan check: reads chunk maps and loaded routes from captured responses, and mines a captured chunk the
+     * browser never loaded (requested by Repeater, the crawler or another tool). Never sends a request.
+     */
+    private final class Passive implements PassiveScanCheck {
+        @Override public String checkName() { return TAB + " chunk maps and captured unloaded chunks"; }
+
+        @Override
+        public AuditResult doCheck(HttpRequestResponse rr) {
+            try {
+                Settings s = current;
+                if (rr == null || rr.request() == null || !rr.hasResponse() || !interesting(rr.request(), rr.response()))
+                    return AuditResult.auditResult();
+                String url = rr.request().url();
+                String origin = ChunkMaps.origin(url);
+                if (origin == null || (s.scopeOnly() && !inScope(url))) return AuditResult.auditResult();
+                Model.Chunk c = model.chunk(ChunkMaps.normalize(url));
+                if (c != null && origin.equals(c.origin) && model.claim(c)) {
+                    model.setStatus(c, Model.Status.FETCHED, rr.response().statusCode());
+                    Run run = new Run(s, null, false, Map.of());
+                    run.mineCaptured(origin, c, rr);
+                    return AuditResult.auditResult(run.issues);
+                }
+                read(rr);
+            } catch (Throwable t) {
+                api.logging().logToError(TAB + ": passive check failed for " + (rr == null || rr.request() == null ? "?" : rr.request().url()) + ": " + t, t);
+            }
+            return AuditResult.auditResult();
+        }
+
+        @Override
+        public ConsolidationAction consolidateIssues(AuditIssue existing, AuditIssue newIssue) {
+            return Issues.consolidate(existing, newIssue);
+        }
+    }
+
+    /**
+     * Active scan check (Burp Suite Professional), once per scanned request: reads the request's own response for chunk
+     * maps, then fetches the still-unloaded chunks of its origin with the scanner's connection (same origin, in scope,
+     * budget and delay from the tab). Each chunk is fetched at most once per project, so later checks of the same origin
+     * send nothing. Only GET requests for static JavaScript files are sent; nothing state-changing.
+     */
+    private final class Active implements ActiveScanCheck {
+        @Override public String checkName() { return TAB + " unloaded JavaScript chunks"; }
+
+        @Override
+        public AuditResult doCheck(HttpRequestResponse base, AuditInsertionPoint ip, Http http) {
+            Settings s = current;
+            if (base == null || base.request() == null) return AuditResult.auditResult();
+            String url = base.request().url();
+            String origin = ChunkMaps.origin(url);
+            if (origin == null || (s.scopeOnly() && !inScope(url))) return AuditResult.auditResult();
+            if (base.hasResponse() && interesting(base.request(), base.response())) read(base);
+            if (model.manifests(origin).isEmpty()) return AuditResult.auditResult();
+            Run run = new Run(s, http, false, Map.of(origin, browserHeaders(base.request())));
+            run.fetch(Set.of(origin));
+            return AuditResult.auditResult(run.issues);
+        }
+
+        @Override
+        public ConsolidationAction consolidateIssues(AuditIssue existing, AuditIssue newIssue) {
+            return Issues.consolidate(existing, newIssue);
         }
     }
 
@@ -591,17 +819,17 @@ public class ChunkHunterExtension implements BurpExtension {
             if (!withResp.isEmpty()) {
                 JMenuItem find = new JMenuItem("ChunkHunter: find chunk maps in selected responses (" + withResp.size() + ")");
                 find.addActionListener(e -> Workers.run(api, pool, () -> {
-                    for (HttpRequestResponse rr : withResp) analyse(rr, false);
+                    for (HttpRequestResponse rr : withResp) read(rr);
                     if (model.manifests(null).isEmpty()) note("no chunk map found in the selected responses.");
                 }));
                 items.add(find);
             }
             JMenuItem fetch = new JMenuItem("ChunkHunter: fetch unloaded chunks of "
                     + (origins.size() == 1 ? origins.iterator().next() : origins.size() + " origins"));
-            fetch.addActionListener(e -> Workers.run(api, pool, () -> {
-                for (HttpRequestResponse rr : withResp) analyse(rr, false);
-                fetch(origins, true);
-            }));
+            fetch.addActionListener(e -> {
+                Settings s = settings(); // on the EDT: the worker never touches Swing components
+                Workers.run(api, pool, () -> fetchManually(origins, withResp, s));
+            });
             items.add(fetch);
             return items;
         }

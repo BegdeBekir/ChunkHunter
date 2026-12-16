@@ -29,7 +29,8 @@ the hidden attack surface to test for broken access control.
 
 - **Reconstructs the full chunk list** from the webpack runtime (`__webpack_require__.u`, `jsonpScriptSrc`, minified and automatic public paths), Vite `manifest.json`, `__vite__mapDeps` / `import()` lists, Angular lazy routes, and the Next.js `_buildManifest.js` / `_ssgManifest.js` (with the page route each chunk serves).
 - **Loaded vs unloaded**: every chunk is compared with what passed through the Proxy (and the site map), so you see exactly which code your session never received.
-- **Fetches only the unloaded chunks**, on an explicit action: same origin as the chunk map only (CDN / other-origin entries are never requested), in scope, with a request budget and delay; fetched chunks are added to the site map.
+- **Fetches only the unloaded chunks**, from the context menu or as an **active scan check**: same origin as the chunk map only (CDN / other-origin entries are never requested), in scope, with a request budget and delay, each chunk once per project; fetched chunks are added to the site map.
+- **Built on Burp's scanner**: a passive scan check reads chunk maps from captured traffic (no requests), an active scan check fetches the unloaded chunks, and Burp handles scope, scheduling and issue de-duplication. The context-menu action runs the same engine on demand and also works in Burp Community.
 - **Extraction per chunk**: client routes from router definitions, API endpoints and URLs, role / permission / feature-flag strings and route-guard names, source-map references, and secrets (built-in secret rules with entropy and confidence checks, always masked).
 - **Diff view — "Only in unloaded chunks"**: routes, endpoints and checks that appear in no script the browser loaded.
 - **Chunk map tree**: manifest → chunk (loaded / unloaded / fetched / other origin) → findings.
@@ -45,8 +46,8 @@ JS Miner, JS Link Finder, JSpector, JavaScript secret scanners and Burp's own pa
 
 ## How it works
 
-1. **Passive** — while you browse, every proxied JavaScript / HTML / JSON response is checked for a chunk map. The chunks it lists are recorded and compared with Proxy traffic: **LOADED** (the browser requested it) or **UNLOADED** (it never did). Chunks on another origin are marked **OTHER ORIGIN** and never fetched. No request is sent.
-2. **Fetch** — right-click any request of the application → **ChunkHunter: fetch unloaded chunks of *origin***. ChunkHunter optionally probes the build manifests the app points to, then requests each unloaded same-origin chunk once (your session's cookie and User-Agent, budget and delay applied). Chunks found inside fetched chunks are followed.
+1. **Passive** — while you browse, ChunkHunter notes which URLs the browser loaded through the Proxy. Its passive scan check reads captured JavaScript / HTML / JSON responses for chunk maps; the chunks they list are compared with Proxy traffic: **LOADED** (the browser requested it) or **UNLOADED** (it never did). Chunks on another origin are marked **OTHER ORIGIN** and never fetched. No request is sent. A never-loaded chunk that another Burp tool captured (Repeater, the crawler) is mined right away.
+2. **Fetch** — right-click any request of the application → **ChunkHunter: fetch unloaded chunks of *origin***, or include the application in an **active scan**. ChunkHunter optionally probes the build manifests the app points to, then requests each unloaded same-origin chunk once (your session's cookie and User-Agent, budget and delay applied). Chunks found inside fetched chunks are followed. The context-menu action also reads the origin's site map for chunk maps, so it works without the passive scanner (Burp Community).
 3. **Extract & diff** — each fetched chunk is mined for routes, API endpoints, access checks, source maps and secrets. A finding is **only in unloaded** when the value appears in no script the browser loaded.
 
 | Chunk state | Meaning |
@@ -75,19 +76,18 @@ JS Miner, JS Link Finder, JSpector, JavaScript secret scanners and Burp's own pa
 
 1. Add the target to **Target → Scope** and browse the application through Burp with your (low-privileged) account.
 2. Open the **ChunkHunter** tab: the **Chunk map** tree lists each chunk map found and its chunks, loaded or unloaded.
-3. Right-click any request of the application → **ChunkHunter: fetch unloaded chunks of *origin*** (or press **Fetch unloaded chunks (all origins)**).
+3. Right-click any request of the application → **ChunkHunter: fetch unloaded chunks of *origin*** (or press **Fetch unloaded chunks (all origins)**). In Burp Suite Professional an active scan of the application does the same.
 4. Review **Only in unloaded chunks**: routes and API endpoints that exist only in code you were never served. Replay them with your session (Repeater) to test access control. **All findings** lists everything, with the chunk as evidence.
 5. Traffic captured before the extension was loaded: select the app's HTML / JavaScript responses → **ChunkHunter: find chunk maps in selected responses**.
 
 ## Settings
 
 - **In-scope only (read and fetch)** — on by default; only in-scope responses are read and only in-scope chunks fetched.
-- **Fetch unloaded chunks automatically** — off by default; when on, newly found unloaded same-origin chunks are fetched without a menu action.
-- **Probe for build manifests** — on the explicit fetch action, request the same-origin Vite `manifest.json` / Next.js `_buildManifest.js` the app points to (once each).
+- **Probe for build manifests** — when fetching (context menu or active scan), request the same-origin Vite `manifest.json` / Next.js `_buildManifest.js` the app points to (once each).
 - **Report Burp issues** — Info issue per chunk map with new routes/endpoints; Medium/High (Low tentative) issues for secrets.
-- **Max requests per run** (default 100) and **Delay between requests** (default 150 ms).
+- **Max requests per run** (default 100; per context-menu run or per scanned request) and **Delay between requests** (default 150 ms).
 
-Burp issues need Burp Suite Professional; chunk discovery, fetching, the tables, the tree and report export work in Community.
+The passive and active scan checks and Burp issues need Burp Suite Professional; in Community the context-menu action discovers chunk maps from the site map and fetches the unloaded chunks, and the tables, the tree and report export all work.
 
 Settings are stored with Burp's extension preferences and survive restarts.
 
@@ -163,18 +163,18 @@ build.sh / build.ps1                         one-command build without Maven
 | [WriteProof](https://github.com/BegdeBekir/WriteProof) | Verify broken access control on writes (POST/PUT/PATCH/DELETE) by reading the resource back |
 | [SessionLifecycle](https://github.com/BegdeBekir/SessionLifecycle) | Verify sessions/tokens die on logout, password change, expiry, fixation and refresh reuse |
 | [ScopeMatrix](https://github.com/BegdeBekir/ScopeMatrix) | Test if an API enforces OAuth token scope, audience, client and expiry (token × endpoint) |
-| [ForbiddenMapper](https://github.com/BegdeBekir/ForbiddenMapper) | Map the content behind a 401/403 and find children where access control is not enforced |
-| [InputTrail](https://github.com/BegdeBekir/InputTrail) | Map where an input resurfaces across the app: stored XSS and CSV injection sinks |
+| [ForbiddenMapper](https://github.com/BegdeBekir/ForbiddenMapper) | Map what exists behind a 401/403 and find children where access control is missing |
+| [InputTrail](https://github.com/BegdeBekir/InputTrail) | Second-order sink mapper: where stored input resurfaces, for stored XSS and CSV injection |
 | [TemplateTrap](https://github.com/BegdeBekir/TemplateTrap) | SSTI detection and template-engine fingerprinting |
 | [SSRF-Pivot](https://github.com/BegdeBekir/SSRF-Pivot) | Map what a confirmed SSRF can reach and test whether its URL filter is consistent |
-| [PropertyScope](https://github.com/BegdeBekir/PropertyScope) | Find over-exposed and mass-assignable JSON object properties (OWASP API3:2023) |
+| [PropertyScope](https://github.com/BegdeBekir/PropertyScope) | Mass assignment proven by read-back; data exposure judged against the app's client code |
 | [ResetPoison](https://github.com/BegdeBekir/ResetPoison) | Prove password-reset link poisoning with Burp Collaborator, one host input at a time |
 | [CacheKey-Mapper](https://github.com/BegdeBekir/CacheKey-Mapper) | Map what a web cache keys on: params, query, path case, slash, Host port, headers, TTL |
 | [RaceForge](https://github.com/BegdeBekir/RaceForge) | Find race candidates, confirm races by state read-back, test attempt-limit bypass races |
 | [GraphQL-AccessMatrix](https://github.com/BegdeBekir/GraphQL-AccessMatrix) | Role-based access-control matrix for GraphQL operations, fields and Relay objects |
 | **ChunkHunter** (this one) | Find and read the SPA JavaScript chunks your browser never loaded (webpack, Vite, Next.js) |
 | [TakeoverWatch](https://github.com/BegdeBekir/TakeoverWatch) | Subdomain takeover detection (CNAME + fingerprints) |
-| [UploadExposure](https://github.com/BegdeBekir/UploadExposure) | Audit stored uploads: access control, predictable names, headers, EXIF, signed URLs |
+| [UploadExposure](https://github.com/BegdeBekir/UploadExposure) | Audit the stored upload: who can read it, guessable names, serving headers, signed URLs |
 
 ## Legal disclaimer
 

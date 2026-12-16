@@ -181,13 +181,20 @@ final class Model {
         return out;
     }
 
+    /** {chunk maps, chunks, never loaded and not fetched yet (incl. failed), fetched, fetch failures}. */
     synchronized int[] counts() {
-        int unloaded = 0, fetched = 0;
+        int unloaded = 0, fetched = 0, failed = 0;
         for (Chunk c : chunks.values()) {
             if (c.status == Status.UNLOADED || c.status == Status.FAILED) unloaded++;
             if (c.status == Status.FETCHED) fetched++;
+            if (c.status == Status.FAILED) failed++;
         }
-        return new int[]{manifests.size(), chunks.size(), unloaded, fetched};
+        return new int[]{manifests.size(), chunks.size(), unloaded, fetched, failed};
+    }
+
+    /** True when this chunk map (same kind, same source URL) is already recorded. */
+    synchronized boolean hasManifest(ChunkMaps.Kind kind, String source) {
+        return manifests.containsKey(kind.name() + " " + ChunkMaps.normalize(source));
     }
 
     synchronized void clear() {
@@ -220,8 +227,13 @@ final class Model {
         return sb.toString();
     }
 
-    synchronized void decode(String text) {
-        if (text == null || !text.startsWith("chunkhunter-model 1\n")) return;
+    /**
+     * Restores a model saved by {@link #encode()}. Returns the number of damaged lines that were skipped (the caller
+     * logs them); text that is not a saved model at all is ignored.
+     */
+    synchronized int decode(String text) {
+        if (text == null || !text.startsWith("chunkhunter-model 1\n")) return 0;
+        int damaged = 0;
         Manifest cur = null;
         for (String line : text.split("\n")) {
             String[] p = line.split("\t", -1);
@@ -243,10 +255,11 @@ final class Model {
                     case "P" -> probed.add(p[1]);
                     default -> { }
                 }
-            } catch (RuntimeException ignored) {
-                // skip a damaged line
+            } catch (RuntimeException damagedLine) {
+                damaged++; // parsing fallback: skip the damaged line, counted and logged by the caller
             }
         }
+        return damaged;
     }
 
     /** One line per chunk: "kind | manifest source | chunk url | status" (used by the end-to-end test and the log). */
